@@ -38,14 +38,12 @@ jobs:
           npx cap init "GIỌNG NÓI VIỆT" "com.aistudio.giongnoiviet" --web-dir=dist
           npx cap add android
 
-          # Chuẩn hóa ảnh icon và ép cập nhật toàn bộ thư mục mipmap Android
-          if [ -f "icon.png" ] || [ -f "icon.jpg" ]; then
-            SRC_ICON=$(ls icon.png icon.jpg 2>/dev/null | head -n 1)
+          # Tạo bộ icon Android bằng chính công cụ @capacitor/assets (không cần convert)
+          if [ -f "icon.png" ]; then
             mkdir -p assets
-            convert "$SRC_ICON" -resize 1024x1024! PNG32:assets/icon-only.png
-            cp assets/icon-only.png assets/icon-foreground.png
-            convert -size 1024x1024 xc:#0f172a PNG32:assets/icon-background.png
-            npx capacitor-assets generate --android
+            cp icon.png assets/icon-only.png
+            cp icon.png assets/icon-foreground.png
+            npx capacitor-assets generate --android --iconBackgroundColor '#0ea5e9'
           fi
 
           # Tự động thêm quyền Micro (RECORD_AUDIO) vào AndroidManifest.xml
