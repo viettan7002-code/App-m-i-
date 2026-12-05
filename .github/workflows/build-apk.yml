@@ -34,15 +34,18 @@ jobs:
 
       - name: Setup Capacitor, Icon & Microphone Permission
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/assets sharp --legacy-peer-deps
+          npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
           npx cap init "GIỌNG NÓI VIỆT" "com.aistudio.giongnoiviet" --web-dir=dist
           npx cap add android
 
-          # Ép định dạng ảnh sang PNG chuẩn 1024x1024 bằng Node sharp để tránh lỗi AAPT2
+          # Chép trực tiếp icon.png đè lên toàn bộ icon mặc định của Android (tránh lỗi @capacitor/assets)
           if [ -f "icon.png" ]; then
-            mkdir -p assets
-            node -e "require('sharp')('icon.png').resize(1024, 1024).png().toFile('assets/icon-only.png').then(() => require('fs').copyFileSync('assets/icon-only.png', 'assets/icon-foreground.png'))"
-            npx capacitor-assets generate --android --iconBackgroundColor '#0ea5e9'
+            rm -rf android/app/src/main/res/mipmap-anydpi-v26
+            for dir in android/app/src/main/res/mipmap-*; do
+              cp -f icon.png "$dir/ic_launcher.png"
+              cp -f icon.png "$dir/ic_launcher_round.png"
+              cp -f icon.png "$dir/ic_launcher_foreground.png"
+            done
           fi
 
           # Tự động thêm quyền Micro (RECORD_AUDIO) vào AndroidManifest.xml
