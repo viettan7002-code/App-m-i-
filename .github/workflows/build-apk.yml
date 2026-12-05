@@ -32,11 +32,22 @@ jobs:
           npm install --legacy-peer-deps
           npx vite build
 
-      - name: Setup Capacitor & Android
+      - name: Setup Capacitor, Icon & Microphone Permission
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
-          npx cap init "AI Voice Studio" "com.aistudio.voiceapp" --web-dir=dist
+          npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/assets --legacy-peer-deps
+          npx cap init "GIỌNG NÓI VIỆT" "com.aistudio.giongnoiviet" --web-dir=dist
           npx cap add android
+
+          # Tự động tạo bộ icon nếu có file icon.png ở thư mục gốc
+          if [ -f "icon.png" ]; then
+            mkdir -p assets
+            cp icon.png assets/icon.png
+            npx capacitor-assets generate --android
+          fi
+
+          # Tự động thêm quyền Micro (RECORD_AUDIO) vào AndroidManifest.xml
+          sed -i 's/<uses-permission android:name="android.permission.INTERNET" \/>/<uses-permission android:name="android.permission.INTERNET" \/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO" \/>\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" \/>/g' android/app/src/main/AndroidManifest.xml
+
           npx cap sync android
 
       - name: Build Debug APK
