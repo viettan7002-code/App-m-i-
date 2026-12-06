@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
-import { generateSpeech, transcribeSpeech } from './services/geminiService';
+import { generateSpeech, getLiveWebSocketUrl, transcribeSpeech } from './services/geminiService';
 import {
   createWavBlob,
   decodePcm24kToFloat32,
@@ -274,6 +274,26 @@ const formatDuration = (totalSeconds: number): string => {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 };
 
+const getAudioContextClass = (): typeof AudioContext | undefined => {
+  if (typeof window === 'undefined') return undefined;
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+  );
+};
+
+const createAudioContext = (preferredSampleRate: number): AudioContext => {
+  const AudioCtx = getAudioContextClass();
+  if (!AudioCtx) {
+    throw new Error('Thiết bị chưa hỗ trợ Web Audio API.');
+  }
+  try {
+    return new AudioCtx({ sampleRate: preferredSampleRate });
+  } catch {
+    return new AudioCtx();
+  }
+};
+
 export default function App() {
   const [text, setText] = useState('');
   const [language, setLanguage] = useState('vi');
@@ -296,6 +316,7 @@ export default function App() {
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioBlobRef = useRef<Blob | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -452,6 +473,7 @@ export default function App() {
 
     setError(null);
     setLoading(true);
+    audioBlobRef.current = null;
     setAudioUrl(null);
 
     try {
@@ -471,6 +493,7 @@ export default function App() {
         isSSML,
       });
       const wavBlob = createWavBlob(base64Audio);
+      audioBlobRef.current = wavBlob;
       const url = URL.createObjectURL(wavBlob);
       setAudioUrl(url);
 
@@ -486,36 +509,48 @@ export default function App() {
     }
   }, [text, selectedVoice, speed, pitch, isSSML]);
 
-      const handleDownload = useCallback(async () => {
+  const handleDownload = useCallback(async () => {
     if (!audioUrl) return;
-    const fileName = `giong_noi_viet_${voiceId}_${Date.now()}.wav`;
+    const fileName = `studio_tts_${voiceId}.wav`;
+    const blob = audioBlobRef.current;
 
-    try {
-      const response = await fetch(audioUrl);
-      const blob = await response.blob();
-      const base64Data = await blobToBase64(blob);
-
-      const androidSaver = (window as unknown as {
-        AndroidSaver?: { saveAudio: (name: string, data: string) => void };
-      }).AndroidSaver;
-
-      if (androidSaver && typeof androidSaver.saveAudio === 'function') {
-        androidSaver.saveAudio(fileName, base64Data);
-        return;
+    if (blob && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        const wavFile = new File([blob], fileName, { type: 'audio/wav' });
+        if (typeof navigator.canShare === 'function' && navigator.canShare({ files: [wavFile] })) {
+          await navigator.share({
+            files: [wavFile],
+            title: fileName,
+          });
+          return;
+        }
+      } catch (err: unknown) {
+        if ((err as { name?: string } | undefined)?.name === 'AbortError') {
+          return;
+        }
       }
-    } catch (err) {
-      console.error('Lỗi lưu file:', err);
+    }
+
+    let downloadHref = audioUrl;
+    const isCapacitorNative = Boolean(
+      (window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()
+    );
+    if (blob && isCapacitorNative) {
+      try {
+        const base64 = await blobToBase64(blob);
+        downloadHref = `data:audio/wav;base64,${base64}`;
+      } catch {
+        downloadHref = audioUrl;
+      }
     }
 
     const a = document.createElement('a');
-    a.href = audioUrl;
+    a.href = downloadHref;
     a.download = fileName;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
   }, [audioUrl, voiceId]);
-
-
 
   const stopRecordingCleanup = useCallback(() => {
     if (timerRef.current !== null) {
@@ -548,8 +583,17 @@ export default function App() {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       mediaStreamRef.current = stream;
 
-      const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
-      const supportedType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t));
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/ogg;codecs=opus',
+        'audio/mp4',
+        'audio/aac',
+      ];
+      const supportedType =
+        typeof MediaRecorder.isTypeSupported === 'function'
+          ? preferredTypes.find((t) => MediaRecorder.isTypeSupported(t))
+          : undefined;
       const recorder = supportedType
         ? new MediaRecorder(stream, { mimeType: supportedType })
         : new MediaRecorder(stream);
@@ -665,7 +709,7 @@ export default function App() {
       return;
     }
 
-    if (!navigator.mediaDevices?.getUserMedia || typeof AudioContext === 'undefined') {
+    if (!navigator.mediaDevices?.getUserMedia || !getAudioContextClass()) {
       setError('Trình duyệt của bạn chưa hỗ trợ trò chuyện âm thanh trực tiếp.');
       return;
     }
@@ -689,16 +733,14 @@ export default function App() {
       });
       liveStreamRef.current = stream;
 
-      const inputCtx = new AudioContext({ sampleRate: 16000 });
-      const outputCtx = new AudioContext({ sampleRate: 24000 });
+      const inputCtx = createAudioContext(16000);
+      const outputCtx = createAudioContext(24000);
       await inputCtx.resume();
       await outputCtx.resume();
       liveInputCtxRef.current = inputCtx;
       liveOutputCtxRef.current = outputCtx;
 
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const voiceParam = encodeURIComponent(selectedVoice.apiId || 'Zephyr');
-      const ws = new WebSocket(`${protocol}//${window.location.host}/api/live?voiceId=${voiceParam}`);
+      const ws = new WebSocket(getLiveWebSocketUrl(selectedVoice.apiId || 'Zephyr'));
       liveWsRef.current = ws;
 
       let micWired = false;
@@ -816,6 +858,8 @@ export default function App() {
         setError('Vui lòng cấp quyền micro để trò chuyện rảnh tay với AI Live.');
       } else if (errName === 'NotFoundError') {
         setError('Không tìm thấy thiết bị micro trên máy của bạn.');
+      } else if (err instanceof Error && err.message.includes('VITE_API_BASE_URL')) {
+        setError(err.message);
       } else {
         setError('Không thể khởi tạo phiên AI Live. Vui lòng thử lại.');
       }
@@ -856,7 +900,7 @@ export default function App() {
         <div className="absolute top-[48%] left-[8%] h-[360px] w-[360px] rounded-full bg-teal-300/15 blur-[120px] animate-liquid-b motion-reduce:animate-none" />
       </div>
 
-      <div className="relative z-10 mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8 space-y-6">
+      <div className="relative z-10 mx-auto max-w-7xl px-4 pt-[max(2rem,env(safe-area-inset-top))] pb-[max(2rem,env(safe-area-inset-bottom))] sm:px-6 lg:px-8 space-y-6">
         {/* Liquid Glass Header Shell */}
         <header className="relative overflow-hidden rounded-[32px] border border-t-white/45 border-l-white/25 border-r-white/15 border-b-white/10 bg-gradient-to-br from-white/[0.14] via-white/[0.06] to-white/[0.02] backdrop-blur-3xl backdrop-saturate-150 px-6 py-7 sm:px-10 shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.42),0_28px_70px_-15px_rgba(0,0,0,0.6)] text-center space-y-3">
           <span

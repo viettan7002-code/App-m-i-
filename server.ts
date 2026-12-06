@@ -101,8 +101,60 @@ interface TranscribeRequestBody {
   language?: unknown;
 }
 
+const ALLOWED_APK_ORIGINS = new Set([
+  "https://localhost",
+  "http://localhost",
+  "capacitor://localhost",
+  "ionic://localhost",
+  "http://127.0.0.1",
+  "https://127.0.0.1",
+]);
+
+function isAllowedCorsOrigin(
+  origin: string | undefined,
+  hostHeader: string | undefined
+): boolean {
+  if (!origin) return false;
+  if (ALLOWED_APK_ORIGINS.has(origin)) return true;
+
+  const extra = (process.env.CORS_ORIGINS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (extra.includes(origin)) return true;
+
+  if (hostHeader) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.host === hostHeader) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 async function startServer() {
   const app = express();
+
+  app.use("/api", (req: Request, res: Response, next) => {
+    const origin = req.headers.origin;
+    if (isAllowedCorsOrigin(origin, req.headers.host)) {
+      res.setHeader("Access-Control-Allow-Origin", origin as string);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+    }
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.get("/api/health", (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
 
   app.post(
     "/api/tts",

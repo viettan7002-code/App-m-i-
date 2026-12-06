@@ -2,8 +2,8 @@
 <html lang="vi" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="./favicon.ico" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>CHUYỂN VĂN BẢN THÀNH GIỌNG NÓI</title>
     <meta name="description" content="Generate high-quality, natural-sounding speech from text using Google's Gemini API. Customize voices, speed, and pitch, with full support for SSML for advanced control." />
     <meta property="og:title" content="CHUYỂN VĂN BẢN THÀNH GIỌNG NÓI" />
@@ -11,42 +11,6 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-      tailwind.config = {
-        theme: {
-          extend: {
-            fontFamily: {
-              sans: ['"Plus Jakarta Sans"', 'system-ui', 'sans-serif'],
-              mono: ['"JetBrains Mono"', 'monospace'],
-            },
-            keyframes: {
-              liquidDriftA: {
-                '0%, 100%': { transform: 'translate3d(0px, 0px, 0) scale(1)' },
-                '50%': { transform: 'translate3d(42px, 28px, 0) scale(1.08)' },
-              },
-              liquidDriftB: {
-                '0%, 100%': { transform: 'translate3d(0px, 0px, 0) scale(1.04)' },
-                '50%': { transform: 'translate3d(-38px, -24px, 0) scale(0.96)' },
-              },
-            },
-            animation: {
-              'liquid-a': 'liquidDriftA 18s ease-in-out infinite',
-              'liquid-b': 'liquidDriftB 22s ease-in-out infinite',
-            },
-          },
-        },
-      };
-    </script>
-    <script type="importmap">
-{
-  "imports": {
-    "react/": "https://aistudiocdn.com/react@^19.2.0/",
-    "react": "https://aistudiocdn.com/react@^19.2.0",
-    "react-dom/": "https://aistudiocdn.com/react-dom@^19.2.0/"
-  }
-}
-</script>
   </head>
   <body class="bg-[#050814] text-slate-100 antialiased selection:bg-sky-400/35 selection:text-white">
     <div id="root"></div>
