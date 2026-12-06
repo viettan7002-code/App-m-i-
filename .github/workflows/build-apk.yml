@@ -30,11 +30,11 @@ jobs:
           VITE_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           npm install --legacy-peer-deps
+          npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/filesystem --legacy-peer-deps
           npx vite build
 
       - name: Setup Capacitor, Icon & Microphone Permission
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/filesystem --legacy-peer-deps
           npx cap init "GIỌNG NÓI VIỆT" "com.aistudio.giongnoiviet" --web-dir=dist
           npx cap add android
 
