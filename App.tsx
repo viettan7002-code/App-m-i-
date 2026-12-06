@@ -1,6 +1,10 @@
 import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
 import { generateSpeech, transcribeSpeech } from './services/geminiService';
-import { createWavBlob } from './utils/audioUtils';
+import {
+  createWavBlob,
+  decodePcm24kToFloat32,
+  float32To16kPcmBase64,
+} from './utils/audioUtils';
 
 // --- Liquid Glass UI Atom Components ---
 
@@ -282,6 +286,12 @@ export default function App() {
   const [isRecording, setIsRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [liveStatus, setLiveStatus] = useState<'idle' | 'connecting' | 'active'>('idle');
+  const [liveMuted, setLiveMuted] = useState(false);
+  const [liveSeconds, setLiveSeconds] = useState(0);
+  const [liveSpeaking, setLiveSpeaking] = useState(false);
+  const [liveUserText, setLiveUserText] = useState('');
+  const [liveModelText, setLiveModelText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
 
@@ -291,6 +301,23 @@ export default function App() {
   const audioChunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
 
+  const liveWsRef = useRef<WebSocket | null>(null);
+  const liveStreamRef = useRef<MediaStream | null>(null);
+  const liveInputCtxRef = useRef<AudioContext | null>(null);
+  const liveOutputCtxRef = useRef<AudioContext | null>(null);
+  const liveProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const liveSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const liveZeroGainRef = useRef<GainNode | null>(null);
+  const liveNextStartTimeRef = useRef<number>(0);
+  const liveActiveSourcesRef = useRef<AudioBufferSourceNode[]>([]);
+  const liveTimerRef = useRef<number | null>(null);
+  const liveMutedRef = useRef<boolean>(false);
+  const liveTurnDoneRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    liveMutedRef.current = liveMuted;
+  }, [liveMuted]);
+
   useEffect(() => {
     return () => {
       if (audioUrl) {
@@ -298,6 +325,82 @@ export default function App() {
       }
     };
   }, [audioUrl]);
+
+  const stopQueuedLivePlayback = useCallback(() => {
+    for (const src of liveActiveSourcesRef.current) {
+      try {
+        src.stop();
+      } catch {
+        // Ignore already stopped buffer source
+      }
+    }
+    liveActiveSourcesRef.current = [];
+    liveNextStartTimeRef.current = 0;
+    setLiveSpeaking(false);
+  }, []);
+
+  const stopLiveSession = useCallback(() => {
+    if (liveTimerRef.current !== null) {
+      window.clearInterval(liveTimerRef.current);
+      liveTimerRef.current = null;
+    }
+
+    stopQueuedLivePlayback();
+
+    if (liveProcessorRef.current) {
+      liveProcessorRef.current.onaudioprocess = null;
+      try {
+        liveProcessorRef.current.disconnect();
+      } catch {
+        // Ignore disconnect error
+      }
+      liveProcessorRef.current = null;
+    }
+
+    if (liveSourceRef.current) {
+      try {
+        liveSourceRef.current.disconnect();
+      } catch {
+        // Ignore disconnect error
+      }
+      liveSourceRef.current = null;
+    }
+
+    if (liveZeroGainRef.current) {
+      try {
+        liveZeroGainRef.current.disconnect();
+      } catch {
+        // Ignore disconnect error
+      }
+      liveZeroGainRef.current = null;
+    }
+
+    liveStreamRef.current?.getTracks().forEach((track) => track.stop());
+    liveStreamRef.current = null;
+
+    if (liveInputCtxRef.current) {
+      liveInputCtxRef.current.close().catch(() => {});
+      liveInputCtxRef.current = null;
+    }
+
+    if (liveOutputCtxRef.current) {
+      liveOutputCtxRef.current.close().catch(() => {});
+      liveOutputCtxRef.current = null;
+    }
+
+    if (liveWsRef.current) {
+      const ws = liveWsRef.current;
+      liveWsRef.current = null;
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close(1000, 'User ended AI Live session');
+      }
+    }
+
+    setLiveStatus('idle');
+    setLiveMuted(false);
+    setLiveSeconds(0);
+    setLiveSpeaking(false);
+  }, [stopQueuedLivePlayback]);
 
   useEffect(() => {
     return () => {
@@ -308,8 +411,9 @@ export default function App() {
         mediaRecorderRef.current.stop();
       }
       mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+      stopLiveSession();
     };
-  }, []);
+  }, [stopLiveSession]);
 
   const currentVoices = useMemo(() => getVoicesForLanguage(language), [language]);
   const filteredVoices = useMemo(
@@ -521,6 +625,218 @@ export default function App() {
       }
     }
   }, [isRecording, transcribing, language, stopRecordingCleanup]);
+
+  const playLivePcmChunk = useCallback((base64Pcm: string) => {
+    const ctx = liveOutputCtxRef.current;
+    if (!ctx) return;
+
+    const float32 = decodePcm24kToFloat32(base64Pcm);
+    if (float32.length === 0) return;
+
+    const buffer = ctx.createBuffer(1, float32.length, 24000);
+    buffer.getChannelData(0).set(float32);
+
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+
+    const startTime = Math.max(ctx.currentTime, liveNextStartTimeRef.current);
+    source.start(startTime);
+    liveNextStartTimeRef.current = startTime + buffer.duration;
+    liveActiveSourcesRef.current.push(source);
+    setLiveSpeaking(true);
+
+    source.onended = () => {
+      liveActiveSourcesRef.current = liveActiveSourcesRef.current.filter((s) => s !== source);
+      if (liveActiveSourcesRef.current.length === 0) {
+        setLiveSpeaking(false);
+      }
+    };
+  }, []);
+
+  const handleToggleLive = useCallback(async () => {
+    if (liveStatus !== 'idle') {
+      stopLiveSession();
+      return;
+    }
+
+    if (isRecording || transcribing) {
+      setError('Vui lòng dừng ghi âm nhập văn bản trước khi gọi AI Live.');
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof AudioContext === 'undefined') {
+      setError('Trình duyệt của bạn chưa hỗ trợ trò chuyện âm thanh trực tiếp.');
+      return;
+    }
+
+    setError(null);
+    setLiveUserText('');
+    setLiveModelText('');
+    setLiveMuted(false);
+    liveMutedRef.current = false;
+    liveTurnDoneRef.current = false;
+    setLiveSeconds(0);
+    setLiveStatus('connecting');
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      liveStreamRef.current = stream;
+
+      const inputCtx = new AudioContext({ sampleRate: 16000 });
+      const outputCtx = new AudioContext({ sampleRate: 24000 });
+      await inputCtx.resume();
+      await outputCtx.resume();
+      liveInputCtxRef.current = inputCtx;
+      liveOutputCtxRef.current = outputCtx;
+
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const voiceParam = encodeURIComponent(selectedVoice.apiId || 'Zephyr');
+      const ws = new WebSocket(`${protocol}//${window.location.host}/api/live?voiceId=${voiceParam}`);
+      liveWsRef.current = ws;
+
+      let micWired = false;
+      const wireMicrophone = () => {
+        if (micWired || !liveInputCtxRef.current || !liveStreamRef.current) return;
+        micWired = true;
+
+        const source = inputCtx.createMediaStreamSource(stream);
+        const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+        const zeroGain = inputCtx.createGain();
+        zeroGain.gain.value = 0;
+
+        liveSourceRef.current = source;
+        liveProcessorRef.current = processor;
+        liveZeroGainRef.current = zeroGain;
+
+        source.connect(processor);
+        processor.connect(zeroGain);
+        zeroGain.connect(inputCtx.destination);
+
+        processor.onaudioprocess = (event) => {
+          if (liveMutedRef.current) return;
+          const activeWs = liveWsRef.current;
+          if (!activeWs || activeWs.readyState !== WebSocket.OPEN) return;
+
+          const inputData = event.inputBuffer.getChannelData(0);
+          const base64Pcm = float32To16kPcmBase64(inputData, inputCtx.sampleRate);
+          activeWs.send(JSON.stringify({ audio: base64Pcm }));
+        };
+      };
+
+      ws.onmessage = (event) => {
+        let msg: {
+          ready?: boolean;
+          audio?: string;
+          interrupted?: boolean;
+          inputTranscript?: string;
+          outputTranscript?: string;
+          turnComplete?: boolean;
+          error?: string;
+        } | null = null;
+
+        try {
+          msg = JSON.parse(event.data as string);
+        } catch {
+          return;
+        }
+
+        if (!msg) return;
+
+        if (msg.error) {
+          setError(msg.error);
+          stopLiveSession();
+          return;
+        }
+
+        if (msg.ready) {
+          setLiveStatus('active');
+          wireMicrophone();
+          if (liveTimerRef.current === null) {
+            liveTimerRef.current = window.setInterval(() => {
+              setLiveSeconds((prev) => prev + 1);
+            }, 1000);
+          }
+        }
+
+        if (msg.inputTranscript) {
+          const textChunk = msg.inputTranscript;
+          if (liveTurnDoneRef.current) {
+            liveTurnDoneRef.current = false;
+            setLiveUserText(textChunk);
+            setLiveModelText('');
+          } else {
+            setLiveUserText((prev) => (prev ? `${prev} ${textChunk}` : textChunk));
+          }
+        }
+
+        if (msg.outputTranscript) {
+          const outChunk = msg.outputTranscript;
+          if (liveTurnDoneRef.current) {
+            liveTurnDoneRef.current = false;
+            setLiveModelText(outChunk);
+          } else {
+            setLiveModelText((prev) => (prev ? `${prev}${outChunk}` : outChunk));
+          }
+        }
+
+        if (msg.interrupted) {
+          stopQueuedLivePlayback();
+        }
+
+        if (msg.audio) {
+          playLivePcmChunk(msg.audio);
+        }
+
+        if (msg.turnComplete) {
+          liveTurnDoneRef.current = true;
+        }
+      };
+
+      ws.onerror = () => {
+        setError('Không thể duy trì kết nối AI Live. Vui lòng thử lại.');
+        stopLiveSession();
+      };
+
+      ws.onclose = () => {
+        if (liveWsRef.current === ws) {
+          stopLiveSession();
+        }
+      };
+    } catch (err: unknown) {
+      stopLiveSession();
+      const errName = (err as { name?: string } | undefined)?.name;
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        setError('Vui lòng cấp quyền micro để trò chuyện rảnh tay với AI Live.');
+      } else if (errName === 'NotFoundError') {
+        setError('Không tìm thấy thiết bị micro trên máy của bạn.');
+      } else {
+        setError('Không thể khởi tạo phiên AI Live. Vui lòng thử lại.');
+      }
+    }
+  }, [
+    liveStatus,
+    isRecording,
+    transcribing,
+    selectedVoice.apiId,
+    stopLiveSession,
+    stopQueuedLivePlayback,
+    playLivePcmChunk,
+  ]);
+
+  const handleToggleLiveMute = useCallback(() => {
+    setLiveMuted((prev) => {
+      const next = !prev;
+      liveMutedRef.current = next;
+      return next;
+    });
+  }, []);
 
   const handleLanguageChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const newLang = e.target.value;
@@ -759,84 +1075,215 @@ export default function App() {
                 onChange={(e) => setText(e.target.value)}
               />
 
-              {/* Liquid Glass Voice Dictation Bar */}
+              {/* Liquid Glass Voice Dictation & AI Live Bar */}
               <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3">
-                <button
-                  type="button"
-                  onClick={handleToggleMic}
-                  disabled={transcribing}
-                  aria-pressed={isRecording}
-                  className={
-                    "inline-flex items-center gap-2.5 rounded-full px-4 py-2.5 text-xs sm:text-sm font-semibold " +
-                    "backdrop-blur-2xl backdrop-saturate-150 transition-all duration-150 " +
-                    "hover:scale-[1.015] active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none " +
-                    "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 whitespace-nowrap shrink-0 " +
-                    (isRecording
-                      ? "bg-gradient-to-b from-rose-500/80 to-red-600/85 text-white border border-t-rose-200/60 border-rose-300/35 shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.45),0_10px_28px_rgba(244,63,94,0.35)]"
-                      : "bg-gradient-to-b from-white/[0.15] to-white/[0.05] hover:from-white/[0.22] hover:to-white/[0.09] text-white/95 border border-t-white/40 border-l-white/25 border-r-white/15 border-b-white/10 shadow-[inset_0_1px_0_rgba(255,255,255,0.32),0_8px_22px_rgba(0,0,0,0.28)]")
-                  }
-                >
-                  {transcribing ? (
-                    <>
-                      <svg
-                        className="animate-spin h-4 w-4 text-sky-200 shrink-0"
-                        xmlns="http://www.w3.org/2000/svg"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        aria-hidden="true"
-                      >
-                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                        <path
-                          className="opacity-75"
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handleToggleMic}
+                    disabled={transcribing || liveStatus !== 'idle'}
+                    aria-pressed={isRecording}
+                    className={
+                      "inline-flex items-center gap-2.5 rounded-full px-4 py-2.5 text-xs sm:text-sm font-semibold " +
+                      "backdrop-blur-2xl backdrop-saturate-150 transition-all duration-150 " +
+                      "hover:scale-[1.015] active:scale-[0.98] disabled:opacity-45 disabled:pointer-events-none " +
+                      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 whitespace-nowrap shrink-0 " +
+                      (isRecording
+                        ? "bg-gradient-to-b from-rose-500/80 to-red-600/85 text-white border border-t-rose-200/60 border-rose-300/35 shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.45),0_10px_28px_rgba(244,63,94,0.35)]"
+                        : "bg-gradient-to-b from-white/[0.15] to-white/[0.05] hover:from-white/[0.22] hover:to-white/[0.09] text-white/95 border border-t-white/40 border-l-white/25 border-r-white/15 border-b-white/10 shadow-[inset_0_1px_0_rgba(255,255,255,0.32),0_8px_22px_rgba(0,0,0,0.28)]")
+                    }
+                  >
+                    {transcribing ? (
+                      <>
+                        <svg
+                          className="animate-spin h-4 w-4 text-sky-200 shrink-0"
+                          xmlns="http://www.w3.org/2000/svg"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          aria-hidden="true"
+                        >
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                          <path
+                            className="opacity-75"
+                            fill="currentColor"
+                            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                          />
+                        </svg>
+                        <span>Đang nhận diện giọng nói...</span>
+                      </>
+                    ) : isRecording ? (
+                      <>
+                        <svg
+                          className="h-4 w-4 text-white shrink-0"
+                          xmlns="http://www.w3.org/2000/svg"
+                          viewBox="0 0 20 20"
                           fill="currentColor"
-                          d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                        />
-                      </svg>
-                      <span>Đang nhận diện giọng nói...</span>
-                    </>
-                  ) : isRecording ? (
-                    <>
-                      <svg
-                        className="h-4 w-4 text-white shrink-0"
-                        xmlns="http://www.w3.org/2000/svg"
-                        viewBox="0 0 20 20"
-                        fill="currentColor"
-                        aria-hidden="true"
-                      >
-                        <rect x="5" y="5" width="10" height="10" rx="2" />
-                      </svg>
-                      <span>
-                        Dừng ghi âm ·{' '}
-                        <span className="font-mono tabular-nums">
-                          {formatDuration(recordingSeconds)}
+                          aria-hidden="true"
+                        >
+                          <rect x="5" y="5" width="10" height="10" rx="2" />
+                        </svg>
+                        <span>
+                          Dừng ghi âm ·{' '}
+                          <span className="font-mono tabular-nums">
+                            {formatDuration(recordingSeconds)}
+                          </span>
                         </span>
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <svg
-                        className="h-4 w-4 text-sky-300 shrink-0"
-                        xmlns="http://www.w3.org/2000/svg"
-                        viewBox="0 0 20 20"
-                        fill="currentColor"
-                        aria-hidden="true"
-                      >
-                        <path d="M7 4a3 3 0 016 0v6a3 3 0 11-6 0V4z" />
-                        <path d="M5.5 9.643a.75.75 0 00-1.5 0V10c0 3.06 2.29 5.585 5.25 5.954V17.5h-1.5a.75.75 0 000 1.5h4.5a.75.75 0 000-1.5h-1.5v-1.546A6.001 6.001 0 0016 10v-.357a.75.75 0 00-1.5 0V10a4.5 4.5 0 01-9 0v-.357z" />
-                      </svg>
-                      <span>Nhập bằng giọng nói</span>
-                    </>
+                      </>
+                    ) : (
+                      <>
+                        <svg
+                          className="h-4 w-4 text-sky-300 shrink-0"
+                          xmlns="http://www.w3.org/2000/svg"
+                          viewBox="0 0 20 20"
+                          fill="currentColor"
+                          aria-hidden="true"
+                        >
+                          <path d="M7 4a3 3 0 016 0v6a3 3 0 11-6 0V4z" />
+                          <path d="M5.5 9.643a.75.75 0 00-1.5 0V10c0 3.06 2.29 5.585 5.25 5.954V17.5h-1.5a.75.75 0 000 1.5h4.5a.75.75 0 000-1.5h-1.5v-1.546A6.001 6.001 0 0016 10v-.357a.75.75 0 00-1.5 0V10a4.5 4.5 0 01-9 0v-.357z" />
+                        </svg>
+                        <span>Nhập bằng giọng nói</span>
+                      </>
+                    )}
+                  </button>
+
+                  {/* Hands-Free AI Live Mic Button */}
+                  <button
+                    type="button"
+                    onClick={handleToggleLive}
+                    disabled={isRecording || transcribing}
+                    aria-pressed={liveStatus !== 'idle'}
+                    className={
+                      "inline-flex items-center gap-2 rounded-full px-4 py-2.5 text-xs sm:text-sm font-semibold " +
+                      "backdrop-blur-2xl backdrop-saturate-150 transition-all duration-150 " +
+                      "hover:scale-[1.015] active:scale-[0.98] disabled:opacity-45 disabled:pointer-events-none " +
+                      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300/70 whitespace-nowrap shrink-0 " +
+                      (liveStatus === 'active'
+                        ? "bg-gradient-to-b from-emerald-400/80 to-teal-600/85 text-white border border-t-emerald-100/65 border-emerald-300/40 shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.5),0_10px_28px_rgba(16,185,129,0.35)]"
+                        : liveStatus === 'connecting'
+                        ? "bg-gradient-to-b from-sky-400/45 to-indigo-500/45 text-white border border-t-white/45 border-white/20 shadow-[inset_0_1px_0_rgba(255,255,255,0.35)]"
+                        : "bg-gradient-to-b from-cyan-400/25 via-sky-500/20 to-indigo-500/25 hover:from-cyan-400/35 hover:to-indigo-500/35 text-white border border-t-cyan-200/50 border-white/20 shadow-[inset_0_1px_0_rgba(255,255,255,0.38),0_8px_24px_rgba(56,189,248,0.2)]")
+                    }
+                  >
+                    {liveStatus === 'connecting' ? (
+                      <>
+                        <svg
+                          className="animate-spin h-4 w-4 text-sky-100 shrink-0"
+                          xmlns="http://www.w3.org/2000/svg"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          aria-hidden="true"
+                        >
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                          <path
+                            className="opacity-75"
+                            fill="currentColor"
+                            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                          />
+                        </svg>
+                        <span>Đang kết nối AI Live...</span>
+                      </>
+                    ) : liveStatus === 'active' ? (
+                      <>
+                        <svg
+                          className="h-4 w-4 text-white shrink-0"
+                          xmlns="http://www.w3.org/2000/svg"
+                          viewBox="0 0 20 20"
+                          fill="currentColor"
+                          aria-hidden="true"
+                        >
+                          <rect x="5" y="5" width="10" height="10" rx="2" />
+                        </svg>
+                        <span>
+                          Kết thúc AI Live ·{' '}
+                          <span className="font-mono tabular-nums">
+                            {formatDuration(liveSeconds)}
+                          </span>
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <svg
+                          className="h-4 w-4 text-emerald-300 shrink-0"
+                          xmlns="http://www.w3.org/2000/svg"
+                          viewBox="0 0 20 20"
+                          fill="currentColor"
+                          aria-hidden="true"
+                        >
+                          <path d="M7 4a3 3 0 016 0v6a3 3 0 11-6 0V4z" />
+                          <path d="M5.5 9.643a.75.75 0 00-1.5 0V10c0 3.06 2.29 5.585 5.25 5.954V17.5h-1.5a.75.75 0 000 1.5h4.5a.75.75 0 000-1.5h-1.5v-1.546A6.001 6.001 0 0016 10v-.357a.75.75 0 00-1.5 0V10a4.5 4.5 0 01-9 0v-.357z" />
+                        </svg>
+                        <span>AI Live</span>
+                      </>
+                    )}
+                  </button>
+
+                  {liveStatus === 'active' && (
+                    <button
+                      type="button"
+                      onClick={handleToggleLiveMute}
+                      aria-pressed={liveMuted}
+                      className={
+                        "inline-flex items-center gap-1.5 rounded-full px-3.5 py-2.5 text-xs font-semibold " +
+                        "backdrop-blur-2xl transition-all duration-150 whitespace-nowrap shrink-0 " +
+                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 " +
+                        (liveMuted
+                          ? "border border-amber-300/45 bg-amber-500/25 text-amber-100"
+                          : "border border-white/20 bg-white/[0.08] hover:bg-white/[0.15] text-slate-100")
+                      }
+                    >
+                      <span>{liveMuted ? 'Bật mic' : 'Tắt mic'}</span>
+                    </button>
                   )}
-                </button>
+                </div>
 
                 <span className="text-xs text-slate-300/75">
-                  {isRecording
+                  {liveStatus === 'active'
+                    ? liveMuted
+                      ? 'Micro đang tạm tắt — nhấn Bật mic để nói tiếp'
+                      : liveSpeaking
+                      ? 'AI Live đang trả lời (nói để ngắt lời bất kỳ lúc nào)'
+                      : 'Trò chuyện rảnh tay đang bật — hãy nói tự nhiên'
+                    : liveStatus === 'connecting'
+                    ? 'Đang mở kênh thoại AI Live...'
+                    : isRecording
                     ? 'Đang thu âm — nhấn lại để chuyển thành chữ'
                     : transcribing
                     ? 'Đang chuyển âm thanh thành văn bản...'
-                    : 'Nhấn nút mic để đọc trực tiếp vào khung soạn thảo'}
+                    : 'Nhấn Nhập bằng giọng nói để ghi chữ hoặc AI Live để trò chuyện rảnh tay'}
                 </span>
               </div>
+
+              {liveStatus !== 'idle' && (liveUserText || liveModelText) && (
+                <div className="mt-3 rounded-[18px] border border-t-white/25 border-white/12 bg-white/[0.05] backdrop-blur-xl p-3.5 space-y-2 text-xs">
+                  {liveUserText && (
+                    <p className="text-slate-200/90 leading-relaxed">
+                      <span className="font-semibold text-sky-300">Bạn: </span>
+                      {liveUserText}
+                    </p>
+                  )}
+                  {liveModelText && (
+                    <div className="flex items-start justify-between gap-3">
+                      <p className="text-slate-100 leading-relaxed">
+                        <span className="font-semibold text-emerald-300">AI Live: </span>
+                        {liveModelText}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setText((prev) =>
+                            prev.trim()
+                              ? `${prev.trimEnd()}\n${liveModelText.trim()}`
+                              : liveModelText.trim()
+                          )
+                        }
+                        className="rounded-full border border-white/15 bg-white/[0.08] hover:bg-white/[0.16] px-2.5 py-1 text-[11px] font-medium text-sky-200 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60"
+                      >
+                        Chèn vào khung
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="mt-4 pt-5 border-t border-white/12 flex flex-wrap gap-3 items-center justify-between">
                 <div className="flex flex-wrap gap-3">

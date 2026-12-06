@@ -1,8 +1,13 @@
+import http from "http";
+import type { IncomingMessage } from "http";
 import path from "path";
 import { fileURLToPath } from "url";
 import express from "express";
 import type { Request, Response } from "express";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, Modality } from "@google/genai";
+import type { LiveServerMessage } from "@google/genai";
+import { WebSocketServer } from "ws";
+import type { WebSocket } from "ws";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,8 +23,9 @@ const ALLOWED_AUDIO_MIME_TYPES = new Set([
 ]);
 const MAX_TEXT_LENGTH = 50000;
 const MAX_AUDIO_BASE64_LENGTH = 15_000_000;
+const MAX_LIVE_AUDIO_CHUNK_BASE64 = 200_000;
 
-// Shared Gemini client for general tasks & audio transcription
+// Shared Gemini client for general tasks & multimodal fallback
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: {
@@ -29,8 +35,19 @@ const ai = new GoogleGenAI({
   },
 });
 
-// Dedicated v1beta client for Gemini 3.8 TTS (speechMetadata / speechConfig require v1beta)
+// Dedicated v1beta client for Gemini 3.8 TTS & Gemini 3.5 Transcribe
 const ttsAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: "v1beta",
+  httpOptions: {
+    headers: {
+      "User-Agent": "aistudio-build",
+    },
+  },
+});
+
+// Dedicated v1beta client for Gemini Live API (BidiGenerateContent requires v1beta)
+const liveAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   apiVersion: "v1beta",
   httpOptions: {
@@ -283,8 +300,173 @@ async function startServer() {
     });
   }
 
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 256 * 1024,
+  });
+
+  server.on("upgrade", (request: IncomingMessage, socket, head) => {
+    try {
+      const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
+      if (url.pathname !== "/api/live") {
+        socket.destroy();
+        return;
+      }
+
+      wss.handleUpgrade(request, socket, head, (clientWs) => {
+        wss.emit("connection", clientWs, request);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  wss.on("connection", async (clientWs: WebSocket, request: IncomingMessage) => {
+    if (!process.env.GEMINI_API_KEY) {
+      clientWs.send(
+        JSON.stringify({
+          error: "GEMINI_API_KEY environment variable is not configured on the server.",
+        })
+      );
+      clientWs.close(1011, "Missing API key");
+      return;
+    }
+
+    const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
+    const requestedVoice = url.searchParams.get("voiceId") || "Zephyr";
+    const voiceName = ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : "Zephyr";
+
+    let clientClosed = false;
+    let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+
+    const sendSafe = (payload: Record<string, unknown>) => {
+      if (clientWs.readyState === 1) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    clientWs.on("close", () => {
+      clientClosed = true;
+      try {
+        session?.close();
+      } catch {
+        // Ignore close errors
+      }
+      session = null;
+    });
+
+    clientWs.on("error", () => {
+      clientClosed = true;
+      try {
+        session?.close();
+      } catch {
+        // Ignore close errors
+      }
+      session = null;
+    });
+
+    try {
+      const liveSession = await liveAi.live.connect({
+        model: "gemini-4-live",
+        config: {
+          responseModalities: [Modality.AUDIO],
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName },
+            },
+          },
+          systemInstruction:
+            "Bạn là trợ lý giọng nói AI Live thông minh, thân thiện của ứng dụng Chuyển Văn Bản Thành Giọng Nói. Hãy trò chuyện rảnh tay tự nhiên, ngắn gọn, rõ ràng bằng tiếng Việt hoặc ngôn ngữ người dùng đang nói. Bạn có thể giải đáp nhanh câu hỏi, gợi ý ý tưởng, hoặc đọc thử một đoạn kịch bản review phim, kể chuyện, tin tức khi được yêu cầu.",
+        },
+        callbacks: {
+          onopen: () => {
+            if (!clientClosed) {
+              sendSafe({ ready: true });
+            }
+          },
+          onmessage: (message: LiveServerMessage) => {
+            if (clientClosed) return;
+            const content = message.serverContent;
+
+            if (content?.inputTranscription?.text) {
+              sendSafe({ inputTranscript: content.inputTranscription.text });
+            }
+            if (content?.outputTranscription?.text) {
+              sendSafe({ outputTranscript: content.outputTranscription.text });
+            }
+            for (const part of content?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                sendSafe({ audio: part.inlineData.data });
+              }
+            }
+            if (content?.interrupted) {
+              sendSafe({ interrupted: true });
+            }
+            if (content?.turnComplete) {
+              sendSafe({ turnComplete: true });
+            }
+          },
+          onerror: (err: unknown) => {
+            console.error("Gemini Live Session Error:", err);
+            const msg =
+              err instanceof Error
+                ? err.message
+                : "Kết nối AI Live gặp sự cố.";
+            sendSafe({ error: msg });
+          },
+          onclose: () => {
+            if (!clientClosed && clientWs.readyState === 1) {
+              clientWs.close(1000, "Live session closed");
+            }
+          },
+        },
+      });
+
+      if (clientClosed) {
+        liveSession.close();
+        return;
+      }
+
+      session = liveSession;
+      sendSafe({ ready: true });
+
+      clientWs.on("message", (rawData) => {
+        if (!session || clientClosed) return;
+        try {
+          const parsed = JSON.parse(rawData.toString()) as { audio?: unknown };
+          if (
+            typeof parsed.audio === "string" &&
+            parsed.audio.length > 0 &&
+            parsed.audio.length <= MAX_LIVE_AUDIO_CHUNK_BASE64
+          ) {
+            session.sendRealtimeInput({
+              audio: {
+                data: parsed.audio,
+                mimeType: "audio/pcm;rate=16000",
+              },
+            });
+          }
+        } catch {
+          // Ignore malformed client frames
+        }
+      });
+    } catch (error: unknown) {
+      console.error("Gemini Live Connect Error:", error);
+      const errObj = error as { message?: string } | undefined;
+      sendSafe({
+        error: errObj?.message || "Không thể kết nối với AI Live.",
+      });
+      if (clientWs.readyState === 1) {
+        clientWs.close(1011, "Live connect failed");
+      }
+    }
+  });
+
   const port = Number(process.env.PORT) || 3000;
-  app.listen(port, "0.0.0.0", () => {
+  server.listen(port, "0.0.0.0", () => {
     console.log(`Server running at http://0.0.0.0:${port}`);
   });
 }

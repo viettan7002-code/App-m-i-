@@ -13,6 +13,16 @@ function decodeBase64(base64: string): Uint8Array {
   return bytes;
 }
 
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
 function hasWavHeader(bytes: Uint8Array): boolean {
   if (bytes.length < 12) return false;
   return (
@@ -88,4 +98,51 @@ export function createWavBlob(base64Audio: string): Blob {
   }
 
   return new Blob([view], { type: 'audio/wav' });
+}
+
+/**
+ * Downsamples Float32 mic samples (if needed) to 16kHz 16-bit little-endian PCM base64
+ * for Gemini Live API input (`audio/pcm;rate=16000`).
+ */
+export function float32To16kPcmBase64(input: Float32Array, inputSampleRate: number): string {
+  const targetRate = 16000;
+  let samples = input;
+
+  if (inputSampleRate !== targetRate && inputSampleRate > 0) {
+    const ratio = inputSampleRate / targetRate;
+    const newLength = Math.max(1, Math.round(input.length / ratio));
+    const resampled = new Float32Array(newLength);
+    for (let i = 0; i < newLength; i++) {
+      const srcIndex = i * ratio;
+      const idx0 = Math.floor(srcIndex);
+      const idx1 = Math.min(idx0 + 1, input.length - 1);
+      const frac = srcIndex - idx0;
+      resampled[i] = input[idx0] * (1 - frac) + input[idx1] * frac;
+    }
+    samples = resampled;
+  }
+
+  const pcmBytes = new Uint8Array(samples.length * 2);
+  const view = new DataView(pcmBytes.buffer);
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    const int16 = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+    view.setInt16(i * 2, int16, true);
+  }
+
+  return encodeBytesToBase64(pcmBytes);
+}
+
+/**
+ * Decodes base64 raw 16-bit little-endian PCM (24kHz) into Float32Array for AudioContext playback.
+ */
+export function decodePcm24kToFloat32(base64Audio: string): Float32Array {
+  const bytes = decodeBase64(base64Audio);
+  const sampleCount = Math.floor(bytes.byteLength / 2);
+  const float32 = new Float32Array(sampleCount);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+  for (let i = 0; i < sampleCount; i++) {
+    float32[i] = view.getInt16(i * 2, true) / 32768.0;
+  }
+  return float32;
 }
