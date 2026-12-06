@@ -32,13 +32,13 @@ jobs:
           npm install --legacy-peer-deps
           npx vite build
 
-      - name: Setup Capacitor, Icon & Microphone Permission
+            - name: Setup Capacitor, Icon & Microphone Permission
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
+          npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/filesystem --legacy-peer-deps
           npx cap init "GIỌNG NÓI VIỆT" "com.aistudio.giongnoiviet" --web-dir=dist
           npx cap add android
 
-          # Chép trực tiếp icon.png đè lên toàn bộ icon mặc định của Android (tránh lỗi @capacitor/assets)
+          # Chép trực tiếp icon.png đè lên toàn bộ icon mặc định của Android
           if [ -f "icon.png" ]; then
             rm -rf android/app/src/main/res/mipmap-anydpi-v26
             for dir in android/app/src/main/res/mipmap-*; do
@@ -48,10 +48,11 @@ jobs:
             done
           fi
 
-          # Tự động thêm quyền Micro (RECORD_AUDIO) vào AndroidManifest.xml
-          sed -i 's/<uses-permission android:name="android.permission.INTERNET" \/>/<uses-permission android:name="android.permission.INTERNET" \/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO" \/>\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" \/>/g' android/app/src/main/AndroidManifest.xml
+          # Thêm quyền Micro và quyền Lưu trữ file vào AndroidManifest.xml
+          sed -i 's/<uses-permission android:name="android.permission.INTERNET" \/>/<uses-permission android:name="android.permission.INTERNET" \/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO" \/>\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" \/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" \/>\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" \/>/g' android/app/src/main/AndroidManifest.xml
 
           npx cap sync android
+
 
       - name: Build Debug APK
         run: |
