@@ -1,7 +1,6 @@
 import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
 import { generateSpeech, transcribeSpeech } from './services/geminiService';
 import { createWavBlob } from './utils/audioUtils';
-import { Filesystem, Directory } from '@capacitor/filesystem';
 
 // --- Liquid Glass UI Atom Components ---
 
@@ -383,7 +382,7 @@ export default function App() {
     }
   }, [text, selectedVoice, speed, pitch, isSSML]);
 
-    const handleDownload = useCallback(async () => {
+      const handleDownload = useCallback(async () => {
     if (!audioUrl) return;
     const fileName = `giong_noi_viet_${voiceId}_${Date.now()}.wav`;
 
@@ -392,25 +391,26 @@ export default function App() {
       const blob = await response.blob();
       const base64Data = await blobToBase64(blob);
 
-      await Filesystem.writeFile({
-        path: `Download/${fileName}`,
-        data: base64Data,
-        directory: Directory.ExternalStorage,
-        recursive: true,
-      });
+      const androidSaver = (window as unknown as {
+        AndroidSaver?: { saveAudio: (name: string, data: string) => void };
+      }).AndroidSaver;
 
-      alert(`Đã lưu thành công file "${fileName}" vào thư mục Tải xuống (Download)!`);
+      if (androidSaver && typeof androidSaver.saveAudio === 'function') {
+        androidSaver.saveAudio(fileName, base64Data);
+        return;
+      }
     } catch (err) {
       console.error('Lỗi lưu file:', err);
-      // Dự phòng nếu chạy trên trình duyệt web thường
-      const a = document.createElement('a');
-      a.href = audioUrl;
-      a.download = fileName;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
     }
+
+    const a = document.createElement('a');
+    a.href = audioUrl;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
   }, [audioUrl, voiceId]);
+
 
 
   const stopRecordingCleanup = useCallback(() => {
