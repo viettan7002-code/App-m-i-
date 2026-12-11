@@ -80,6 +80,12 @@ jobs:
           fi
           npx cap sync android
 
+      - name: Apply custom app icon assets
+        run: |
+          if [ -d "resources/android/res" ]; then
+            cp -rf resources/android/res/* android/app/src/main/res/
+          fi
+
       - name: Configure Android microphone & audio permissions
         run: |
           node -e '

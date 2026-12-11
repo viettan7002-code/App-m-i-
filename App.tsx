@@ -324,6 +324,8 @@ export default function App() {
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [showServerConfig, setShowServerConfig] = useState(false);
   const [serverUrlInput, setServerUrlInput] = useState(() => getApiBaseUrl());
+  const [testingServerUrl, setTestingServerUrl] = useState(false);
+  const [serverStatusMsg, setServerStatusMsg] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioBlobRef = useRef<Blob | null>(null);
@@ -932,8 +934,17 @@ export default function App() {
             aria-hidden="true"
             className="pointer-events-none absolute inset-x-12 top-0 h-px bg-gradient-to-r from-transparent via-white/75 to-transparent"
           />
+          <div className="flex justify-center">
+            <div className="rounded-[22px] border border-t-white/50 border-white/20 bg-white/10 p-1.5 shadow-[0_14px_34px_rgba(14,165,233,0.35)]">
+              <img
+                src="./app-icon.png"
+                alt="Biểu tượng ứng dụng GIỌNG NÓI VIỆT"
+                className="h-16 w-16 sm:h-20 sm:w-20 rounded-[16px] object-cover"
+              />
+            </div>
+          </div>
           <div className="flex flex-wrap items-center justify-center gap-2 text-xs font-medium text-sky-100/85">
-            <span>Studio Giọng Nói AI</span>
+            <span>Ứng dụng tạo giọng nói cho người Việt</span>
             <span aria-hidden="true" className="text-white/35">·</span>
             <span className="tabular-nums">40 Giọng Việt</span>
             <span aria-hidden="true" className="text-white/35">·</span>
@@ -942,10 +953,10 @@ export default function App() {
             <span className="font-mono tabular-nums">24 kHz WAV</span>
           </div>
           <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-white [text-wrap:balance] drop-shadow-[0_2px_14px_rgba(0,0,0,0.35)]">
-            Chuyển Văn Bản Thành Giọng Nói
+            GIỌNG NÓI VIỆT
           </h1>
           <p className="text-sm sm:text-base text-slate-200/85 max-w-2xl mx-auto leading-relaxed">
-            Tổng hợp giọng nói tự nhiên đa sắc thái cho review phim, kể chuyện, bản tin và hội thoại.
+            Ứng dụng tạo giọng nói cho người Việt — tổng hợp giọng nói tự nhiên đa sắc thái cho review phim, kể chuyện, bản tin và hội thoại.
           </p>
         </header>
 
@@ -1388,14 +1399,22 @@ export default function App() {
                 )}
               </div>
 
-              {error && (
+              {(error || serverStatusMsg) && (
                 <div
                   role="alert"
-                  className="mt-4 rounded-[18px] border border-t-red-300/45 border-red-400/30 bg-red-500/20 backdrop-blur-2xl p-4 text-sm font-medium text-red-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] space-y-3"
+                  className={
+                    "mt-4 rounded-[18px] border backdrop-blur-2xl p-4 text-sm font-medium shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] space-y-3 " +
+                    (serverStatusMsg && !error
+                      ? "border-t-emerald-300/45 border-emerald-400/30 bg-emerald-500/20 text-emerald-100"
+                      : "border-t-red-300/45 border-red-400/30 bg-red-500/20 text-red-100")
+                  }
                 >
-                  <div className="flex items-start gap-3">
+                  <div className="flex items-start gap-3 min-w-0">
                     <svg
-                      className="h-5 w-5 text-red-200 shrink-0 mt-0.5"
+                      className={
+                        "h-5 w-5 shrink-0 mt-0.5 " +
+                        (serverStatusMsg && !error ? "text-emerald-200" : "text-red-200")
+                      }
                       xmlns="http://www.w3.org/2000/svg"
                       viewBox="0 0 20 20"
                       fill="currentColor"
@@ -1408,10 +1427,12 @@ export default function App() {
                       />
                     </svg>
                     <div className="space-y-2 flex-1 min-w-0">
-                      <p className="leading-relaxed">{error}</p>
+                      <p className="leading-relaxed break-words [overflow-wrap:anywhere]">
+                        {error || serverStatusMsg}
+                      </p>
                       {(isNativeWebView() ||
-                        error.includes('máy chủ') ||
-                        error.includes('AI Live')) && (
+                        (error ?? '').includes('máy chủ') ||
+                        (error ?? '').includes('AI Live')) && (
                         <button
                           type="button"
                           onClick={() => {
@@ -1436,27 +1457,41 @@ export default function App() {
                         onChange={(e) => setServerUrlInput(e.target.value)}
                         placeholder="https://your-server.onrender.com"
                         aria-label="URL máy chủ backend HTTPS"
-                        className="flex-1 rounded-[12px] border border-white/25 bg-slate-950/55 px-3 py-2 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-300/60"
+                        className="flex-1 min-w-0 rounded-[12px] border border-white/25 bg-slate-950/55 px-3 py-2 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-300/60"
                       />
-                      <div className="flex gap-2">
+                      <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
-                          onClick={() => {
+                          disabled={testingServerUrl}
+                          onClick={async () => {
+                            setTestingServerUrl(true);
+                            setServerStatusMsg(null);
                             const saved = setCustomApiBaseUrl(serverUrlInput);
                             setServerUrlInput(saved || getApiBaseUrl());
-                            setShowServerConfig(false);
-                            setError(null);
+                            const diag = await diagnoseBackendConnection();
+                            setTestingServerUrl(false);
+                            if (diag) {
+                              setError(diag);
+                            } else {
+                              setError(null);
+                              setShowServerConfig(false);
+                              setServerStatusMsg(
+                                'Kết nối máy chủ thành công! Bạn có thể sử dụng AI Live và Tạo giọng nói.'
+                              );
+                            }
                           }}
-                          className="rounded-[12px] bg-sky-500/80 hover:bg-sky-500 px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+                          className="rounded-[12px] bg-sky-500/80 hover:bg-sky-500 disabled:opacity-50 px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap"
                         >
-                          Lưu URL
+                          {testingServerUrl ? 'Đang kiểm tra...' : 'Lưu & Kiểm tra'}
                         </button>
                         <button
                           type="button"
+                          disabled={testingServerUrl}
                           onClick={() => {
                             setCustomApiBaseUrl('');
                             setServerUrlInput(getApiBaseUrl());
                             setShowServerConfig(false);
+                            setServerStatusMsg(null);
                             setError(null);
                           }}
                           className="rounded-[12px] border border-white/25 bg-white/10 hover:bg-white/20 px-3 py-2 text-xs font-medium text-slate-100 transition-colors whitespace-nowrap"
@@ -1507,6 +1542,14 @@ export default function App() {
             </div>
           </div>
         </div>
+
+        {/* Developer Footer */}
+        <footer className="rounded-[22px] border border-t-white/25 border-white/10 bg-gradient-to-r from-white/[0.08] via-white/[0.04] to-white/[0.08] backdrop-blur-2xl px-6 py-4 text-center shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]">
+          <p className="text-xs sm:text-sm text-slate-200/85 font-medium">
+            GIỌNG NÓI VIỆT · Ứng dụng tạo giọng nói cho người Việt · Nhà phát triển:{' '}
+            <span className="font-semibold text-sky-200">Tân Nguyễn</span>
+          </p>
+        </footer>
       </div>
     </div>
   );
