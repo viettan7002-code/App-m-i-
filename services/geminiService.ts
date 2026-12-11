@@ -12,9 +12,14 @@ export interface TranscribeRequest {
   language: string;
 }
 
-export function getApiBaseUrl(): string {
-  const raw = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "";
-  return raw.trim().replace(/\/+$/, "");
+const DEFAULT_APK_API_BASE_URL =
+  "https://ais-pre-mud4inme74a5nw6haea7p7-539491880276.asia-southeast1.run.app";
+
+function normalizeBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
 }
 
 export function isNativeWebView(): boolean {
@@ -27,14 +32,30 @@ export function isNativeWebView(): boolean {
   );
 }
 
+export function getApiBaseUrl(): string {
+  const envUrl = normalizeBaseUrl(
+    (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? ""
+  );
+  if (envUrl) return envUrl;
+  if (isNativeWebView()) return DEFAULT_APK_API_BASE_URL;
+  return "";
+}
+
 function buildApiUrl(path: string): string {
   const baseUrl = getApiBaseUrl();
-  if (!baseUrl && isNativeWebView()) {
-    throw new Error(
-      "Ứng dụng APK chưa được cấu hình địa chỉ máy chủ (VITE_API_BASE_URL). Hãy thiết lập VITE_API_BASE_URL trong GitHub trước khi build APK."
-    );
+  if (!baseUrl) return path;
+
+  if (typeof window !== "undefined" && !isNativeWebView()) {
+    try {
+      if (new URL(baseUrl).origin === window.location.origin) {
+        return path;
+      }
+    } catch {
+      // Ignore URL parse check fallback
+    }
   }
-  return baseUrl ? `${baseUrl}${path}` : path;
+
+  return `${baseUrl}${path}`;
 }
 
 export function getLiveWebSocketUrl(voiceId: string): string {
@@ -44,13 +65,8 @@ export function getLiveWebSocketUrl(voiceId: string): string {
   if (baseUrl) {
     const parsed = new URL(baseUrl);
     const wsProtocol = parsed.protocol === "https:" ? "wss:" : "ws:";
-    return `${wsProtocol}//${parsed.host}/api/live?voiceId=${voiceParam}`;
-  }
-
-  if (isNativeWebView()) {
-    throw new Error(
-      "Ứng dụng APK chưa được cấu hình địa chỉ máy chủ (VITE_API_BASE_URL) cho tính năng AI Live."
-    );
+    const basePath = parsed.pathname.replace(/\/+$/, "");
+    return `${wsProtocol}//${parsed.host}${basePath}/api/live?voiceId=${voiceParam}`;
   }
 
   const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";

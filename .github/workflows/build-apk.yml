@@ -2,120 +2,111 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches:
+      - main
+      - master
   workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: 'Public backend API URL (e.g. https://your-server.example.com) for TTS, Mic, and AI Live'
+        required: false
+        type: string
 
 jobs:
-  build:
+  build-android-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
 
-      - name: Setup Java 21
-        uses: actions/setup-java@v5
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Install dependencies & Build Web
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          VITE_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: |
-          npm install --legacy-peer-deps
-          npx vite build
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Setup Capacitor, Icon, Mic & Native Download Bridge
-        run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
-          npx cap init "GIỌNG NÓI VIỆT" "com.aistudio.giongnoiviet" --web-dir=dist
-          npx cap add android
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('package.json') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
 
-          if [ -f "icon.png" ]; then
-            rm -rf android/app/src/main/res/mipmap-anydpi-v26
-            for dir in android/app/src/main/res/mipmap-*; do
-              cp -f icon.png "$dir/ic_launcher.png"
-              cp -f icon.png "$dir/ic_launcher_round.png"
-              cp -f icon.png "$dir/ic_launcher_foreground.png"
-            done
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
           fi
 
-          sed -i 's/<uses-permission android:name="android.permission.INTERNET" \/>/<uses-permission android:name="android.permission.INTERNET" \/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO" \/>\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" \/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" \/>/g' android/app/src/main/AndroidManifest.xml
+      - name: Build web bundle
+        env:
+          VITE_API_BASE_URL: ${{ inputs.api_base_url || vars.VITE_API_BASE_URL || secrets.VITE_API_BASE_URL || 'https://ais-pre-mud4inme74a5nw6haea7p7-539491880276.asia-southeast1.run.app' }}
+        run: npm run build
 
-          cat << 'EOF' > android/app/src/main/java/com/aistudio/giongnoiviet/MainActivity.java
-          package com.aistudio.giongnoiviet;
-
-          import android.content.ContentValues;
-          import android.net.Uri;
-          import android.os.Build;
-          import android.os.Bundle;
-          import android.os.Environment;
-          import android.provider.MediaStore;
-          import android.util.Base64;
-          import android.webkit.JavascriptInterface;
-          import android.widget.Toast;
-          import com.getcapacitor.BridgeActivity;
-          import java.io.File;
-          import java.io.FileOutputStream;
-          import java.io.OutputStream;
-
-          public class MainActivity extends BridgeActivity {
-              @Override
-              public void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
-                  if (this.bridge != null && this.bridge.getWebView() != null) {
-                      this.bridge.getWebView().addJavascriptInterface(new Object() {
-                          @JavascriptInterface
-                          public void saveAudio(String fileName, String base64Data) {
-                              try {
-                                  byte[] data = Base64.decode(base64Data, Base64.DEFAULT);
-                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                      ContentValues values = new ContentValues();
-                                      values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
-                                      values.put(MediaStore.Downloads.MIME_TYPE, "audio/wav");
-                                      values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-                                      Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                                      if (uri != null) {
-                                          try (OutputStream out = getContentResolver().openOutputStream(uri)) {
-                                              if (out != null) out.write(data);
-                                          }
-                                      }
-                                  } else {
-                                      File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                                      if (!dir.exists()) dir.mkdirs();
-                                      File file = new File(dir, fileName);
-                                      try (FileOutputStream out = new FileOutputStream(file)) {
-                                          out.write(data);
-                                      }
-                                  }
-                                  runOnUiThread(() -> Toast.makeText(MainActivity.this, "Đã lưu vào Tải xuống: " + fileName, Toast.LENGTH_LONG).show());
-                              } catch (Exception e) {
-                                  runOnUiThread(() -> Toast.makeText(MainActivity.this, "Lỗi lưu file: " + e.getMessage(), Toast.LENGTH_LONG).show());
-                              }
-                          }
-                      }, "AndroidSaver");
-                  }
-              }
-          }
-          EOF
-
+      - name: Prepare Capacitor Android project
+        env:
+          CI: 'true'
+          CAPACITOR_TELEMETRY: 'false'
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
           npx cap sync android
 
-      - name: Build Debug APK
+      - name: Configure Android microphone & audio permissions
         run: |
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace
+          node -e '
+          const fs = require("fs");
+          const manifestPath = "android/app/src/main/AndroidManifest.xml";
+          let xml = fs.readFileSync(manifestPath, "utf8");
+          const entries = [
+            "<uses-permission android:name=\"android.permission.INTERNET\" />",
+            "<uses-permission android:name=\"android.permission.RECORD_AUDIO\" />",
+            "<uses-permission android:name=\"android.permission.MODIFY_AUDIO_SETTINGS\" />",
+            "<uses-feature android:name=\"android.hardware.microphone\" android:required=\"false\" />"
+          ];
+          const missing = entries.filter((entry) => {
+            const match = entry.match(/android:name="([^"]+)"/);
+            return match ? !xml.includes(match[1]) : !xml.includes(entry);
+          });
+          if (missing.length > 0) {
+            xml = xml.replace("</manifest>", "    " + missing.join("\n    ") + "\n</manifest>");
+            fs.writeFileSync(manifestPath, xml, "utf8");
+          }
+          '
 
-      - name: Upload APK
+      - name: Accept Android SDK licenses
+        run: |
+          SDKMANAGER=$(command -v sdkmanager || find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}" -name sdkmanager -type f | head -n 1)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug-apk
+          name: tts-studio-ai-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
