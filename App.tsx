@@ -1,5 +1,13 @@
 import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
-import { generateSpeech, getLiveWebSocketUrl, transcribeSpeech } from './services/geminiService';
+import {
+  diagnoseBackendConnection,
+  generateSpeech,
+  getApiBaseUrl,
+  getLiveWebSocketUrl,
+  isNativeWebView,
+  setCustomApiBaseUrl,
+  transcribeSpeech,
+} from './services/geminiService';
 import {
   createWavBlob,
   decodePcm24kToFloat32,
@@ -314,6 +322,8 @@ export default function App() {
   const [liveModelText, setLiveModelText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [showServerConfig, setShowServerConfig] = useState(false);
+  const [serverUrlInput, setServerUrlInput] = useState(() => getApiBaseUrl());
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioBlobRef = useRef<Blob | null>(null);
@@ -744,6 +754,8 @@ export default function App() {
       liveWsRef.current = ws;
 
       let micWired = false;
+      let liveReady = false;
+      let liveErrorReported = false;
       const wireMicrophone = () => {
         if (micWired || !liveInputCtxRef.current || !liveStreamRef.current) return;
         micWired = true;
@@ -792,12 +804,14 @@ export default function App() {
         if (!msg) return;
 
         if (msg.error) {
+          liveErrorReported = true;
           setError(msg.error);
           stopLiveSession();
           return;
         }
 
         if (msg.ready) {
+          liveReady = true;
           setLiveStatus('active');
           wireMicrophone();
           if (liveTimerRef.current === null) {
@@ -842,13 +856,24 @@ export default function App() {
       };
 
       ws.onerror = () => {
-        setError('Không thể duy trì kết nối AI Live. Vui lòng thử lại.');
+        if (liveErrorReported) return;
+        liveErrorReported = true;
         stopLiveSession();
+        void diagnoseBackendConnection().then((diag) => {
+          setError(diag || 'Không thể duy trì kết nối AI Live. Vui lòng thử lại.');
+        });
       };
 
       ws.onclose = () => {
         if (liveWsRef.current === ws) {
+          const closedBeforeReady = !liveReady && !liveErrorReported;
           stopLiveSession();
+          if (closedBeforeReady) {
+            liveErrorReported = true;
+            void diagnoseBackendConnection().then((diag) => {
+              setError(diag || 'Không thể duy trì kết nối AI Live. Vui lòng thử lại.');
+            });
+          }
         }
       };
     } catch (err: unknown) {
@@ -1366,22 +1391,81 @@ export default function App() {
               {error && (
                 <div
                   role="alert"
-                  className="mt-4 rounded-[18px] border border-t-red-300/45 border-red-400/30 bg-red-500/20 backdrop-blur-2xl p-4 text-sm font-medium text-red-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] flex items-center gap-3"
+                  className="mt-4 rounded-[18px] border border-t-red-300/45 border-red-400/30 bg-red-500/20 backdrop-blur-2xl p-4 text-sm font-medium text-red-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] space-y-3"
                 >
-                  <svg
-                    className="h-5 w-5 text-red-200 shrink-0"
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 20 20"
-                    fill="currentColor"
-                    aria-hidden="true"
-                  >
-                    <path
-                      fillRule="evenodd"
-                      d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 6a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 6zm0 9a1 1 0 100-2 1 1 0 000 2z"
-                      clipRule="evenodd"
-                    />
-                  </svg>
-                  <span>{error}</span>
+                  <div className="flex items-start gap-3">
+                    <svg
+                      className="h-5 w-5 text-red-200 shrink-0 mt-0.5"
+                      xmlns="http://www.w3.org/2000/svg"
+                      viewBox="0 0 20 20"
+                      fill="currentColor"
+                      aria-hidden="true"
+                    >
+                      <path
+                        fillRule="evenodd"
+                        d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 6a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 6zm0 9a1 1 0 100-2 1 1 0 000 2z"
+                        clipRule="evenodd"
+                      />
+                    </svg>
+                    <div className="space-y-2 flex-1 min-w-0">
+                      <p className="leading-relaxed">{error}</p>
+                      {(isNativeWebView() ||
+                        error.includes('máy chủ') ||
+                        error.includes('AI Live')) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setServerUrlInput(getApiBaseUrl());
+                            setShowServerConfig((prev) => !prev);
+                          }}
+                          className="text-xs font-semibold text-sky-200 underline underline-offset-2 hover:text-white transition-colors"
+                        >
+                          {showServerConfig
+                            ? 'Ẩn cấu hình URL máy chủ'
+                            : 'Đổi URL máy chủ backend (HTTPS)'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {showServerConfig && (
+                    <div className="pt-2 border-t border-white/15 flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="url"
+                        value={serverUrlInput}
+                        onChange={(e) => setServerUrlInput(e.target.value)}
+                        placeholder="https://your-server.onrender.com"
+                        aria-label="URL máy chủ backend HTTPS"
+                        className="flex-1 rounded-[12px] border border-white/25 bg-slate-950/55 px-3 py-2 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-300/60"
+                      />
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const saved = setCustomApiBaseUrl(serverUrlInput);
+                            setServerUrlInput(saved || getApiBaseUrl());
+                            setShowServerConfig(false);
+                            setError(null);
+                          }}
+                          className="rounded-[12px] bg-sky-500/80 hover:bg-sky-500 px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+                        >
+                          Lưu URL
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCustomApiBaseUrl('');
+                            setServerUrlInput(getApiBaseUrl());
+                            setShowServerConfig(false);
+                            setError(null);
+                          }}
+                          className="rounded-[12px] border border-white/25 bg-white/10 hover:bg-white/20 px-3 py-2 text-xs font-medium text-slate-100 transition-colors whitespace-nowrap"
+                        >
+                          Mặc định
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </LiquidCard>
