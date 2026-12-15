@@ -65,15 +65,24 @@ jobs:
           VITE_API_BASE_URL: ${{ inputs.api_base_url || vars.VITE_API_BASE_URL || secrets.VITE_API_BASE_URL || 'https://ais-pre-mud4inme74a5nw6haea7p7-539491880276.asia-southeast1.run.app' }}
         run: npm run build
 
-      - name: Sync Capacitor Android
+      - name: Prepare & Sync Capacitor Android
         env:
           CI: 'true'
           CAPACITOR_TELEMETRY: 'false'
         run: |
-          if [ ! -d "android" ]; then
+          if [ ! -d "android" ] || [ ! -f "android/gradlew" ] || [ ! -f "android/gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "Thư mục android hoặc gradlew chưa đầy đủ — đang khởi tạo lại bằng npx cap add android..."
+            if [ -f "android/app/src/main/AndroidManifest.xml" ]; then
+              cp "android/app/src/main/AndroidManifest.xml" /tmp/custom-AndroidManifest.xml
+            fi
+            rm -rf android
             npx cap add android
+            if [ -f /tmp/custom-AndroidManifest.xml ]; then
+              cp /tmp/custom-AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+            fi
           fi
           npx cap sync android
+          ls -la android/gradlew
 
       - name: Ensure AndroidManifest permissions
         run: |
