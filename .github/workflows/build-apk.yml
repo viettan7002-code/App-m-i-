@@ -58,7 +58,9 @@ jobs:
             gradle-${{ runner.os }}-
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: |
+          rm -f package-lock.json
+          npm install --no-audit --no-fund --legacy-peer-deps
 
       - name: Build web bundle
         env:
