@@ -1,12 +1,10 @@
 import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
 import {
-  diagnoseBackendConnection,
   generateSpeech,
-  getApiBaseUrl,
-  getLiveWebSocketUrl,
-  isNativeWebView,
-  setCustomApiBaseUrl,
+  hasConfiguredApiKeys,
+  startDirectLiveSession,
   transcribeSpeech,
+  type DirectLiveSessionHandle,
 } from './services/geminiService';
 import {
   createWavBlob,
@@ -434,11 +432,8 @@ export default function App() {
   const [liveModelText, setLiveModelText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
-  const [showServerConfig, setShowServerConfig] = useState(false);
-  const [serverUrlInput, setServerUrlInput] = useState(() => getApiBaseUrl());
-  const [testingServerUrl, setTestingServerUrl] = useState(false);
-  const [serverStatusMsg, setServerStatusMsg] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuInitialTab, setMenuInitialTab] = useState<'clone' | 'apikeys'>('clone');
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyItems, setHistoryItems] = useState<VoiceHistoryRecord[]>([]);
   const [clonedVoices, setClonedVoices] = useState<ClonedVoiceProfile[]>(() => {
@@ -646,7 +641,8 @@ export default function App() {
   const audioChunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
 
-  const liveWsRef = useRef<WebSocket | null>(null);
+  const liveSessionRef = useRef<DirectLiveSessionHandle | null>(null);
+  const liveCancelledRef = useRef<boolean>(false);
   const liveStreamRef = useRef<MediaStream | null>(null);
   const liveInputCtxRef = useRef<AudioContext | null>(null);
   const liveOutputCtxRef = useRef<AudioContext | null>(null);
@@ -733,12 +729,11 @@ export default function App() {
       liveOutputCtxRef.current = null;
     }
 
-    if (liveWsRef.current) {
-      const ws = liveWsRef.current;
-      liveWsRef.current = null;
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-        ws.close(1000, 'User ended AI Live session');
-      }
+    liveCancelledRef.current = true;
+    if (liveSessionRef.current) {
+      const activeSession = liveSessionRef.current;
+      liveSessionRef.current = null;
+      activeSession.close();
     }
 
     setLiveStatus('idle');
@@ -1162,6 +1157,13 @@ export default function App() {
       return;
     }
 
+    if (!hasConfiguredApiKeys()) {
+      setError(
+        'Chưa có Gemini API Key nào được lưu. Vui lòng mở Menu (☰) > Quản lý API Key để dán 1 hoặc nhiều key.'
+      );
+      return;
+    }
+
     if (!navigator.mediaDevices?.getUserMedia || !getAudioContextClass()) {
       setError('Trình duyệt của bạn chưa hỗ trợ trò chuyện âm thanh trực tiếp.');
       return;
@@ -1173,6 +1175,7 @@ export default function App() {
     setLiveMuted(false);
     liveMutedRef.current = false;
     liveTurnDoneRef.current = false;
+    liveCancelledRef.current = false;
     setLiveSeconds(0);
     setLiveStatus('connecting');
 
@@ -1193,13 +1196,14 @@ export default function App() {
           autoGainControl: true,
         },
       });
+      if (liveCancelledRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       liveStreamRef.current = stream;
 
       await inputCtx.resume();
       await outputCtx.resume();
-
-      const ws = new WebSocket(getLiveWebSocketUrl(selectedVoice.apiId || 'Zephyr'));
-      liveWsRef.current = ws;
 
       let micWired = false;
       let liveReady = false;
@@ -1223,107 +1227,78 @@ export default function App() {
 
         processor.onaudioprocess = (event) => {
           if (liveMutedRef.current) return;
-          const activeWs = liveWsRef.current;
-          if (!activeWs || activeWs.readyState !== WebSocket.OPEN) return;
+          const activeSession = liveSessionRef.current;
+          if (!activeSession) return;
 
           const inputData = event.inputBuffer.getChannelData(0);
           const base64Pcm = float32To16kPcmBase64(inputData, inputCtx.sampleRate);
-          activeWs.send(JSON.stringify({ audio: base64Pcm }));
+          activeSession.sendAudio(base64Pcm);
         };
       };
 
-      ws.onmessage = (event) => {
-        let msg: {
-          ready?: boolean;
-          audio?: string;
-          interrupted?: boolean;
-          inputTranscript?: string;
-          outputTranscript?: string;
-          turnComplete?: boolean;
-          error?: string;
-        } | null = null;
-
-        try {
-          msg = JSON.parse(event.data as string);
-        } catch {
-          return;
-        }
-
-        if (!msg) return;
-
-        if (msg.error) {
-          liveErrorReported = true;
-          setError(msg.error);
-          stopLiveSession();
-          return;
-        }
-
-        if (msg.ready) {
-          liveReady = true;
-          setLiveStatus('active');
-          wireMicrophone();
-          if (liveTimerRef.current === null) {
-            liveTimerRef.current = window.setInterval(() => {
-              setLiveSeconds((prev) => prev + 1);
-            }, 1000);
-          }
-        }
-
-        if (msg.inputTranscript) {
-          const textChunk = msg.inputTranscript;
-          if (liveTurnDoneRef.current) {
-            liveTurnDoneRef.current = false;
-            setLiveUserText(textChunk);
-            setLiveModelText('');
-          } else {
-            setLiveUserText((prev) => (prev ? `${prev} ${textChunk}` : textChunk));
-          }
-        }
-
-        if (msg.outputTranscript) {
-          const outChunk = msg.outputTranscript;
-          if (liveTurnDoneRef.current) {
-            liveTurnDoneRef.current = false;
-            setLiveModelText(outChunk);
-          } else {
-            setLiveModelText((prev) => (prev ? `${prev}${outChunk}` : outChunk));
-          }
-        }
-
-        if (msg.interrupted) {
-          stopQueuedLivePlayback();
-        }
-
-        if (msg.audio) {
-          playLivePcmChunk(msg.audio);
-        }
-
-        if (msg.turnComplete) {
-          liveTurnDoneRef.current = true;
-        }
-      };
-
-      ws.onerror = () => {
-        if (liveErrorReported) return;
-        liveErrorReported = true;
-        stopLiveSession();
-        void diagnoseBackendConnection().then((diag) => {
-          setError(diag || 'Không thể duy trì kết nối AI Live. Vui lòng thử lại.');
-        });
-      };
-
-      ws.onclose = () => {
-        if (liveWsRef.current === ws) {
-          const closedBeforeReady = !liveReady && !liveErrorReported;
-          stopLiveSession();
-          if (closedBeforeReady) {
+      const sessionHandle = await startDirectLiveSession({
+        voiceId: selectedVoice.apiId || 'Zephyr',
+        callbacks: {
+          onReady: () => {
+            if (liveCancelledRef.current) return;
+            liveReady = true;
+            setLiveStatus('active');
+            wireMicrophone();
+            if (liveTimerRef.current === null) {
+              liveTimerRef.current = window.setInterval(() => {
+                setLiveSeconds((prev) => prev + 1);
+              }, 1000);
+            }
+          },
+          onInputTranscript: (textChunk) => {
+            if (liveTurnDoneRef.current) {
+              liveTurnDoneRef.current = false;
+              setLiveUserText(textChunk);
+              setLiveModelText('');
+            } else {
+              setLiveUserText((prev) => (prev ? `${prev} ${textChunk}` : textChunk));
+            }
+          },
+          onOutputTranscript: (outChunk) => {
+            if (liveTurnDoneRef.current) {
+              liveTurnDoneRef.current = false;
+              setLiveModelText(outChunk);
+            } else {
+              setLiveModelText((prev) => (prev ? `${prev}${outChunk}` : outChunk));
+            }
+          },
+          onInterrupted: () => {
+            stopQueuedLivePlayback();
+          },
+          onAudio: (base64Pcm) => {
+            playLivePcmChunk(base64Pcm);
+          },
+          onTurnComplete: () => {
+            liveTurnDoneRef.current = true;
+          },
+          onError: (msg) => {
+            if (liveErrorReported) return;
             liveErrorReported = true;
-            void diagnoseBackendConnection().then((diag) => {
-              setError(diag || 'Không thể duy trì kết nối AI Live. Vui lòng thử lại.');
-            });
-          }
-        }
-      };
+            setError(msg);
+            stopLiveSession();
+          },
+          onClose: () => {
+            const wasCancelled = liveCancelledRef.current;
+            const closedBeforeReady = !liveReady && !liveErrorReported && !wasCancelled;
+            stopLiveSession();
+            if (closedBeforeReady) {
+              liveErrorReported = true;
+              setError('Không thể duy trì kết nối AI Live. Vui lòng kiểm tra lại API Key hoặc mạng.');
+            }
+          },
+        },
+      });
+
+      if (liveCancelledRef.current) {
+        sessionHandle.close();
+        return;
+      }
+      liveSessionRef.current = sessionHandle;
     } catch (err: unknown) {
       stopLiveSession();
       const errName = (err as { name?: string } | undefined)?.name;
@@ -1331,7 +1306,7 @@ export default function App() {
         setError('Vui lòng cấp quyền micro để trò chuyện rảnh tay với AI Live.');
       } else if (errName === 'NotFoundError') {
         setError('Không tìm thấy thiết bị micro trên máy của bạn.');
-      } else if (err instanceof Error && err.message.includes('VITE_API_BASE_URL')) {
+      } else if (err instanceof Error && err.message) {
         setError(err.message);
       } else {
         setError('Không thể khởi tạo phiên AI Live. Vui lòng thử lại.');
@@ -1423,7 +1398,10 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setMenuOpen(true)}
+              onClick={() => {
+                setMenuInitialTab('clone');
+                setMenuOpen(true);
+              }}
               aria-label="Mở menu chức năng"
               aria-expanded={menuOpen}
               className="relative inline-flex min-h-[44px] items-center justify-center rounded-[18px] border border-t-white/45 border-white/20 bg-gradient-to-b from-white/[0.16] to-white/[0.06] hover:from-white/[0.25] hover:to-white/[0.12] p-2.5 sm:p-3 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_10px_24px_rgba(0,0,0,0.35)] transition-all active:scale-95 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
@@ -2077,22 +2055,14 @@ export default function App() {
                 )}
               </div>
 
-              {(error || serverStatusMsg) && (
+              {error && (
                 <div
                   role="alert"
-                  className={
-                    "mt-4 rounded-[18px] border backdrop-blur-2xl p-4 text-sm font-medium shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] space-y-3 " +
-                    (serverStatusMsg && !error
-                      ? "border-t-emerald-300/45 border-emerald-400/30 bg-emerald-500/20 text-emerald-100"
-                      : "border-t-red-300/45 border-red-400/30 bg-red-500/20 text-red-100")
-                  }
+                  className="mt-4 rounded-[18px] border border-t-red-300/45 border-red-400/30 bg-red-500/20 backdrop-blur-2xl p-4 text-sm font-medium text-red-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] space-y-2.5"
                 >
                   <div className="flex items-start gap-3 min-w-0">
                     <svg
-                      className={
-                        "h-5 w-5 shrink-0 mt-0.5 " +
-                        (serverStatusMsg && !error ? "text-emerald-200" : "text-red-200")
-                      }
+                      className="h-5 w-5 shrink-0 mt-0.5 text-red-200"
                       xmlns="http://www.w3.org/2000/svg"
                       viewBox="0 0 20 20"
                       fill="currentColor"
@@ -2106,79 +2076,22 @@ export default function App() {
                     </svg>
                     <div className="space-y-2 flex-1 min-w-0">
                       <p className="leading-relaxed break-words [overflow-wrap:anywhere]">
-                        {error || serverStatusMsg}
+                        {error}
                       </p>
-                      {(isNativeWebView() ||
-                        (error ?? '').includes('máy chủ') ||
-                        (error ?? '').includes('AI Live')) && (
+                      {(error.includes('API Key') || error.includes('hết lượt')) && (
                         <button
                           type="button"
                           onClick={() => {
-                            setServerUrlInput(getApiBaseUrl());
-                            setShowServerConfig((prev) => !prev);
+                            setMenuInitialTab('apikeys');
+                            setMenuOpen(true);
                           }}
-                          className="text-xs font-semibold text-sky-200 underline underline-offset-2 hover:text-white transition-colors"
+                          className="inline-flex items-center gap-1.5 rounded-full border border-sky-300/45 bg-sky-500/25 hover:bg-sky-500/40 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors"
                         >
-                          {showServerConfig
-                            ? 'Ẩn cấu hình URL máy chủ'
-                            : 'Đổi URL máy chủ backend (HTTPS)'}
+                          Mở Quản lý API Key
                         </button>
                       )}
                     </div>
                   </div>
-
-                  {showServerConfig && (
-                    <div className="pt-2 border-t border-white/15 flex flex-col sm:flex-row gap-2">
-                      <input
-                        type="url"
-                        value={serverUrlInput}
-                        onChange={(e) => setServerUrlInput(e.target.value)}
-                        placeholder="https://your-server.onrender.com"
-                        aria-label="URL máy chủ backend HTTPS"
-                        className="flex-1 min-w-0 rounded-[12px] border border-white/25 bg-slate-950/55 px-3 py-2 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-300/60"
-                      />
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          disabled={testingServerUrl}
-                          onClick={async () => {
-                            setTestingServerUrl(true);
-                            setServerStatusMsg(null);
-                            const saved = setCustomApiBaseUrl(serverUrlInput);
-                            setServerUrlInput(saved || getApiBaseUrl());
-                            const diag = await diagnoseBackendConnection();
-                            setTestingServerUrl(false);
-                            if (diag) {
-                              setError(diag);
-                            } else {
-                              setError(null);
-                              setShowServerConfig(false);
-                              setServerStatusMsg(
-                                'Kết nối máy chủ thành công! Bạn có thể sử dụng AI Live và Tạo giọng nói.'
-                              );
-                            }
-                          }}
-                          className="rounded-[12px] bg-sky-500/80 hover:bg-sky-500 disabled:opacity-50 px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap"
-                        >
-                          {testingServerUrl ? 'Đang kiểm tra...' : 'Lưu & Kiểm tra'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={testingServerUrl}
-                          onClick={() => {
-                            setCustomApiBaseUrl('');
-                            setServerUrlInput(getApiBaseUrl());
-                            setShowServerConfig(false);
-                            setServerStatusMsg(null);
-                            setError(null);
-                          }}
-                          className="rounded-[12px] border border-white/25 bg-white/10 hover:bg-white/20 px-3 py-2 text-xs font-medium text-slate-100 transition-colors whitespace-nowrap"
-                        >
-                          Mặc định
-                        </button>
-                      </div>
-                    </div>
-                  )}
                 </div>
               )}
             </LiquidCard>
@@ -2248,6 +2161,7 @@ export default function App() {
 
       <MenuDrawer
         open={menuOpen}
+        initialTab={menuInitialTab}
         onClose={() => setMenuOpen(false)}
         clonedVoices={clonedVoices}
         activeVoiceId={selectedVoice?.id || voiceId}

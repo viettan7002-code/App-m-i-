@@ -1,9 +1,13 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
+  clearAllApiKeys,
   cloneVoiceProfile,
-  diagnoseBackendConnection,
-  getApiBaseUrl,
-  setCustomApiBaseUrl,
+  deleteApiKeyById,
+  getApiKeysSnapshot,
+  saveApiKeysFromText,
+  selectActiveApiKey,
+  subscribeApiKeys,
+  type ApiKeyViewItem,
 } from '../services/geminiService';
 
 export interface ClonedVoiceProfile {
@@ -20,6 +24,7 @@ export interface ClonedVoiceProfile {
 
 interface MenuDrawerProps {
   open: boolean;
+  initialTab?: 'clone' | 'apikeys';
   onClose: () => void;
   clonedVoices: ClonedVoiceProfile[];
   activeVoiceId: string;
@@ -55,6 +60,7 @@ const formatSeconds = (total: number): string => {
 
 export const MenuDrawer: React.FC<MenuDrawerProps> = ({
   open,
+  initialTab = 'clone',
   onClose,
   clonedVoices,
   activeVoiceId,
@@ -66,7 +72,7 @@ export const MenuDrawer: React.FC<MenuDrawerProps> = ({
   autoDialogue,
   onToggleAutoDialogue,
 }) => {
-  const [activeTab, setActiveTab] = useState<'clone' | 'server'>('clone');
+  const [activeTab, setActiveTab] = useState<'clone' | 'apikeys'>(initialTab);
   const [profileName, setProfileName] = useState('Giọng của tôi');
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
@@ -77,9 +83,9 @@ export const MenuDrawer: React.FC<MenuDrawerProps> = ({
   const [cloneError, setCloneError] = useState<string | null>(null);
   const [cloneSuccess, setCloneSuccess] = useState<string | null>(null);
 
-  const [serverUrl, setServerUrl] = useState(() => getApiBaseUrl());
-  const [testingServer, setTestingServer] = useState(false);
-  const [serverMsg, setServerMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [rawKeysInput, setRawKeysInput] = useState('');
+  const [apiKeysList, setApiKeysList] = useState<ApiKeyViewItem[]>(() => getApiKeysSnapshot());
+  const [keyNotice, setKeyNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -105,6 +111,12 @@ export const MenuDrawer: React.FC<MenuDrawerProps> = ({
   }, [samplePreviewUrl]);
 
   useEffect(() => {
+    const syncKeys = () => setApiKeysList(getApiKeysSnapshot());
+    syncKeys();
+    return subscribeApiKeys(syncKeys);
+  }, []);
+
+  useEffect(() => {
     if (!open) {
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
         recorderRef.current.stop();
@@ -112,9 +124,11 @@ export const MenuDrawer: React.FC<MenuDrawerProps> = ({
       stopRecordingResources();
       setIsRecording(false);
     } else {
-      setServerUrl(getApiBaseUrl());
+      setActiveTab(initialTab);
+      setApiKeysList(getApiKeysSnapshot());
+      setKeyNotice(null);
     }
-  }, [open, stopRecordingResources]);
+  }, [open, initialTab, stopRecordingResources]);
 
   const setSampleAudio = useCallback((blob: Blob, mime: string) => {
     setSampleBlob(blob);
@@ -291,7 +305,7 @@ export const MenuDrawer: React.FC<MenuDrawerProps> = ({
             />
             <div className="min-w-0">
               <h2 className="text-base font-bold text-white truncate">Menu GIỌNG NÓI VIỆT</h2>
-              <p className="text-xs text-sky-200/80 truncate">Sao chép giọng nói & cài đặt</p>
+              <p className="text-xs text-sky-200/80 truncate">Sao chép giọng nói & API Key</p>
             </div>
           </div>
           <button
@@ -322,15 +336,15 @@ export const MenuDrawer: React.FC<MenuDrawerProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('server')}
+            onClick={() => setActiveTab('apikeys')}
             className={
               'rounded-[12px] px-3 py-2 text-xs font-semibold transition-all ' +
-              (activeTab === 'server'
+              (activeTab === 'apikeys'
                 ? 'bg-gradient-to-b from-sky-400/70 to-indigo-500/70 text-white border border-t-white/45 border-white/20 shadow-md'
                 : 'text-slate-300 hover:text-white hover:bg-white/[0.06]')
             }
           >
-            Máy chủ APK (HTTPS)
+            Quản lý API Key
           </button>
         </div>
 
@@ -593,65 +607,178 @@ export const MenuDrawer: React.FC<MenuDrawerProps> = ({
             </div>
           </div>
         ) : (
-          <div className="rounded-[20px] border border-t-white/30 border-white/15 bg-white/[0.06] p-4 space-y-3">
-            <h3 className="text-sm font-bold text-white">Địa chỉ máy chủ Backend (HTTPS)</h3>
-            <p className="text-xs text-slate-300/85 leading-relaxed">
-              Dùng khi chạy bản Android APK để trỏ tới máy chủ công khai (Render, Railway, Cloud Run...) đã triển khai mã nguồn <span className="font-mono text-sky-200">server.ts</span>.
-            </p>
-            <input
-              type="url"
-              value={serverUrl}
-              onChange={(e) => setServerUrl(e.target.value)}
-              placeholder="https://your-server.onrender.com"
-              aria-label="URL máy chủ backend HTTPS"
-              className="w-full rounded-[12px] border border-white/25 bg-slate-950/55 px-3 py-2 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-300/60"
-            />
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={testingServer}
-                onClick={async () => {
-                  setTestingServer(true);
-                  setServerMsg(null);
-                  const saved = setCustomApiBaseUrl(serverUrl);
-                  setServerUrl(saved || getApiBaseUrl());
-                  const diag = await diagnoseBackendConnection();
-                  setTestingServer(false);
-                  if (diag) {
-                    setServerMsg({ ok: false, text: diag });
-                  } else {
-                    setServerMsg({ ok: true, text: 'Kết nối máy chủ thành công!' });
+          <div className="space-y-4">
+            <div className="rounded-[20px] border border-t-white/30 border-white/15 bg-white/[0.06] p-4 space-y-3">
+              <div>
+                <h3 className="text-sm font-bold text-white">Quản lý Gemini API Key</h3>
+                <p className="text-xs text-slate-300/85 mt-1 leading-relaxed">
+                  Ứng dụng gọi trực tiếp Gemini API trên thiết bị (không cần máy chủ trung gian). Dán 1 hoặc nhiều key (mỗi key 1 dòng — hỗ trợ thoải mái 10–20 key), hệ thống sẽ tự động xoay vòng khi có key hết lượt.
+                </p>
+              </div>
+
+              <textarea
+                rows={5}
+                value={rawKeysInput}
+                onChange={(e) => setRawKeysInput(e.target.value)}
+                placeholder={'Dán 1 hoặc nhiều Gemini API Key (mỗi key một dòng)...\nAIzaSy...\nAIzaSy...'}
+                aria-label="Danh sách Gemini API Key"
+                spellCheck={false}
+                className="w-full rounded-[14px] border border-white/25 bg-slate-950/60 px-3 py-2.5 text-xs font-mono text-white placeholder:text-slate-400/80 focus:outline-none focus:ring-2 focus:ring-sky-300/60 resize-y"
+              />
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!rawKeysInput.trim()) {
+                      setKeyNotice({
+                        ok: false,
+                        text: 'Vui lòng dán ít nhất 1 Gemini API Key vào ô phía trên.',
+                      });
+                      return;
+                    }
+                    const res = saveApiKeysFromText(rawKeysInput);
+                    setApiKeysList(getApiKeysSnapshot());
+                    if (res.added === 0 && res.refreshed === 0) {
+                      setKeyNotice({
+                        ok: false,
+                        text: 'Không tìm thấy API Key hợp lệ nào. Hãy kiểm tra lại định dạng key.',
+                      });
+                      return;
+                    }
+                    setRawKeysInput('');
+                    const parts: string[] = [];
+                    if (res.added > 0) parts.push(`đã thêm ${res.added} key mới`);
+                    if (res.refreshed > 0) parts.push(`làm mới ${res.refreshed} key sẵn có`);
+                    if (res.invalidCount > 0) parts.push(`bỏ qua ${res.invalidCount} dòng không hợp lệ`);
+                    setKeyNotice({
+                      ok: true,
+                      text: `Lưu thành công (${parts.join(', ')}) — Tổng cộng ${res.total} API Key.`,
+                    });
+                  }}
+                  className="flex-1 rounded-full bg-gradient-to-b from-sky-400/90 to-indigo-600/90 hover:from-sky-300 hover:to-indigo-500 border border-t-white/50 border-white/20 px-4 py-2.5 text-xs font-semibold text-white shadow-md transition-all"
+                >
+                  Lưu danh sách Key
+                </button>
+              </div>
+
+              {keyNotice && (
+                <p
+                  className={
+                    'rounded-[12px] border px-3 py-2 text-xs leading-relaxed ' +
+                    (keyNotice.ok
+                      ? 'border-emerald-400/35 bg-emerald-500/20 text-emerald-100'
+                      : 'border-red-400/35 bg-red-500/20 text-red-100')
                   }
-                }}
-                className="flex-1 rounded-full bg-sky-500/85 hover:bg-sky-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white transition-colors"
-              >
-                {testingServer ? 'Đang kiểm tra...' : 'Lưu & Kiểm tra'}
-              </button>
-              <button
-                type="button"
-                disabled={testingServer}
-                onClick={() => {
-                  setCustomApiBaseUrl('');
-                  setServerUrl(getApiBaseUrl());
-                  setServerMsg(null);
-                }}
-                className="rounded-full border border-white/25 bg-white/10 hover:bg-white/20 px-4 py-2 text-xs font-medium text-slate-100 transition-colors"
-              >
-                Mặc định
-              </button>
+                >
+                  {keyNotice.text}
+                </p>
+              )}
             </div>
-            {serverMsg && (
-              <p
-                className={
-                  'rounded-[12px] border px-3 py-2.5 text-xs leading-relaxed break-words [overflow-wrap:anywhere] ' +
-                  (serverMsg.ok
-                    ? 'border-emerald-400/35 bg-emerald-500/20 text-emerald-100'
-                    : 'border-red-400/35 bg-red-500/20 text-red-100')
-                }
-              >
-                {serverMsg.text}
-              </p>
-            )}
+
+            <div className="rounded-[20px] border border-t-white/30 border-white/15 bg-white/[0.06] p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-sky-200">
+                  Danh sách API Key đã lưu ({apiKeysList.length})
+                </h4>
+                {apiKeysList.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearAllApiKeys();
+                      setApiKeysList([]);
+                      setKeyNotice({ ok: true, text: 'Đã xóa toàn bộ API Key khỏi thiết bị.' });
+                    }}
+                    className="rounded-[10px] border border-red-400/35 bg-red-500/15 hover:bg-red-500/25 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition-colors"
+                  >
+                    Xóa tất cả
+                  </button>
+                )}
+              </div>
+
+              {apiKeysList.length === 0 ? (
+                <p className="text-xs text-slate-300/75 leading-relaxed py-2">
+                  Chưa có API Key nào được lưu trên thiết bị. Hãy dán key ở ô phía trên rồi nhấn <span className="text-sky-200 font-semibold">Lưu danh sách Key</span>.
+                </p>
+              ) : (
+                <ul className="space-y-2 max-h-72 overflow-y-auto pr-0.5">
+                  {apiKeysList.map((item, idx) => {
+                    const isActive = item.status === 'active';
+                    const isExhausted = item.status === 'exhausted';
+                    const statusLabel = isActive
+                      ? 'Đang dùng'
+                      : isExhausted
+                        ? item.cooldownReason === 'invalid'
+                          ? 'Hết lượt · Lỗi key'
+                          : 'Hết lượt'
+                        : 'Sẵn sàng';
+
+                    const statusBadgeClass = isActive
+                      ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
+                      : isExhausted
+                        ? 'border-amber-400/45 bg-amber-500/20 text-amber-200'
+                        : 'border-sky-300/30 bg-sky-500/15 text-sky-200';
+
+                    return (
+                      <li
+                        key={item.id}
+                        className={
+                          'rounded-[14px] border p-3 transition-colors flex items-center justify-between gap-2 ' +
+                          (isActive
+                            ? 'border-emerald-300/40 bg-emerald-500/10'
+                            : 'border-white/15 bg-slate-950/45')
+                        }
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
+                              #{idx + 1}
+                            </span>
+                            <span className="font-mono text-xs font-semibold text-white truncate">
+                              {item.maskedKey}
+                            </span>
+                            <span
+                              className={
+                                'rounded-[8px] border px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap ' +
+                                statusBadgeClass
+                              }
+                            >
+                              {statusLabel}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {(!isActive || isExhausted) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                selectActiveApiKey(item.id);
+                                setApiKeysList(getApiKeysSnapshot());
+                              }}
+                              className="rounded-[10px] border border-sky-300/35 bg-sky-500/20 hover:bg-sky-500/35 px-2.5 py-1 text-[11px] font-semibold text-sky-100 transition-colors whitespace-nowrap"
+                            >
+                              {isExhausted ? 'Thử lại' : 'Dùng key'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              deleteApiKeyById(item.id);
+                              setApiKeysList(getApiKeysSnapshot());
+                            }}
+                            aria-label={`Xóa key ${item.maskedKey}`}
+                            className="rounded-[10px] border border-white/15 bg-white/[0.08] hover:bg-red-500/25 hover:border-red-400/40 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:text-red-100 transition-colors"
+                          >
+                            Xóa
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
           </div>
         )}
 
