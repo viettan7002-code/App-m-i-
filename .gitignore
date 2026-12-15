@@ -23,7 +23,11 @@ dist-ssr
 *.sln
 *.sw?
 
-# Capacitor generated native projects
-android/
+# Capacitor generated build outputs & local IDE caches
+android/.gradle/
+android/build/
+android/app/build/
+android/capacitor-cordova-android-plugins/build/
+android/local.properties
+android/.idea/
 ios/
-

@@ -13,6 +13,16 @@ import {
   decodePcm24kToFloat32,
   float32To16kPcmBase64,
 } from './utils/audioUtils';
+import { MenuDrawer, type ClonedVoiceProfile } from './components/MenuDrawer';
+import { HistoryModal } from './components/HistoryModal';
+import {
+  clearHistoryRecordings,
+  deleteHistoryRecording,
+  listHistoryRecordings,
+  saveHistoryRecording,
+  type VoiceHistoryRecord,
+} from './utils/historyDb';
+import { mixSpeechWithBackgroundMusic } from './utils/bgmMixer';
 
 // --- Liquid Glass UI Atom Components ---
 
@@ -245,24 +255,84 @@ const getVoicesForLanguage = (lang: string): Voice[] => {
   ];
 };
 
-const SCENARIOS = [
+type ScenarioPreset = {
+  name: string;
+  text: string;
+  autoEmotion?: boolean;
+  autoDialogue?: boolean;
+};
+
+const SCENARIOS: ScenarioPreset[] = [
   {
     name: 'Hùng Cường (Mạnh mẽ)',
     text: 'CHÀO MỪNG QUÝ VỊ ĐÃ QUAY TRỞ LẠI! Đây là đấu trường rực lửa nhất năm 2024. Hãy chuẩn bị sẵn sàng cho những màn trình diễn đỉnh cao sắp tới!',
+    autoEmotion: true,
+    autoDialogue: false,
   },
   {
     name: 'Review Phim',
     text: 'Tập phim hôm nay bắt đầu với một khung cảnh đầy u ám. Nhân vật chính bước ra từ bóng tối, đôi mắt anh ta chứa đầy sự hận thù. Liệu bí mật nào đang chờ đón chúng ta phía trước?',
+    autoEmotion: true,
+    autoDialogue: false,
   },
   {
     name: 'Kể chuyện bé Bún',
     text: 'Ngày xửa ngày xưa, có một bé thỏ tên là Bún. Bún có bộ lông trắng muốt như bông tuyết và hai cái tai dài lúc nào cũng vểnh lên nghe ngóng...',
+    autoEmotion: true,
+    autoDialogue: false,
   },
   {
     name: 'Tin tức thể thao',
     text: 'Kết thúc hiệp thi đấu thứ nhất, đội tuyển Việt Nam đang tạm dẫn trước với tỉ số một không. Bàn thắng duy nhất được ghi do công của tiền đạo mang áo số chín.',
+    autoEmotion: false,
+    autoDialogue: false,
+  },
+  {
+    name: 'Cảm xúc sâu (Miền Nam)',
+    text: 'Trời ơi, đậu rồi mọi người ơi, vui muốn xỉu luôn vậy đó! Vậy mà chạy về tới đầu ngõ định khoe với ngoại, nhìn thấy dải băng tang trắng xóa mà cổ họng mình nghẹn đắng lại... Ngoại ơi... Con làm được rồi nè ngoại ơi, sao ngoại hổng chờ con vậy ngoại?!...',
+    autoEmotion: true,
+    autoDialogue: false,
+  },
+  {
+    name: 'Đối thoại Nam - Nữ',
+    text: 'Linh: "Nay anh lãnh lương mà sao mặt buồn hiu vậy? Vui lên coi nào!"\nTuấn: "Linh à... Anh xin lỗi... Chắc tụi mình phải xa nhau thôi em ơi..."\nLinh: "Đồ ngốc này! Dù sướng hay khổ tụi mình cũng cùng nhau gánh vác, anh đừng có đẩy em ra xa nữa được hông..."',
+    autoEmotion: true,
+    autoDialogue: true,
   },
 ];
+
+const getScenarioPresetModes = (
+  scenario: ScenarioPreset,
+): { autoEmotion: boolean; autoDialogue: boolean } => {
+  if (typeof scenario.autoEmotion === 'boolean' && typeof scenario.autoDialogue === 'boolean') {
+    return {
+      autoEmotion: scenario.autoEmotion,
+      autoDialogue: scenario.autoDialogue,
+    };
+  }
+
+  const combined = `${scenario.name}\n${scenario.text}`;
+  const speakerMatches = scenario.text.match(/(?:^|\n)\s*[A-ZÀ-Ỹa-zà-ỹ0-9 _-]{1,24}:/g) || [];
+  const dashDialogueMatches = scenario.text.match(/(?:^|\n)\s*[-—–]\s+\S/g) || [];
+  const isDialogue =
+    /hội thoại|đối thoại|kịch bản/i.test(scenario.name) ||
+    speakerMatches.length >= 2 ||
+    dashDialogueMatches.length >= 2;
+
+  if (isDialogue) {
+    return { autoEmotion: true, autoDialogue: true };
+  }
+
+  const isNewsOrNotice =
+    /tin tức|bản tin|thông báo|thời sự|dự báo/i.test(combined) &&
+    !/kể chuyện|truyện|tâm sự|review|diễn cảm/i.test(scenario.name);
+
+  if (isNewsOrNotice) {
+    return { autoEmotion: false, autoDialogue: false };
+  }
+
+  return { autoEmotion: true, autoDialogue: false };
+};
 
 const blobToBase64 = (blob: Blob): Promise<string> =>
   new Promise((resolve, reject) => {
@@ -302,6 +372,48 @@ const createAudioContext = (preferredSampleRate: number): AudioContext => {
   }
 };
 
+interface BgmSuggestionGroup {
+  category: string;
+  items: string[];
+}
+
+const BGM_SUGGESTION_GROUPS: BgmSuggestionGroup[] = [
+  {
+    category: 'Tuyên truyền & Y tế',
+    items: [
+      'nhạc nền phát thanh thông báo nhẹ nhàng, đều nhịp, trang trọng',
+      'nhạc sáo trúc quê hương miền Nam êm dịu, ấm áp, chậm rãi',
+      'nhạc nền tuyên truyền tươi sáng, phấn khởi, nhịp điệu rộn ràng',
+      'nhạc nền thời sự nghiêm túc, trầm ổn, rõ nhịp',
+    ],
+  },
+  {
+    category: 'Cảm xúc & Kể chuyện',
+    items: [
+      'nhạc piano buồn chậm rãi, sâu lắng, da diết',
+      'nhạc đàn tranh và sáo trúc quê hương trầm ấm, nhẹ nhàng',
+      'nhạc guitar mộc tươi sáng, ấm áp, nhịp nhàng',
+      'nhạc ambient thư giãn êm dịu, tiếng mưa nhẹ',
+    ],
+  },
+  {
+    category: 'Tin tức & Giải trí',
+    items: [
+      'nhạc nền tin tức mạnh mẽ, sôi động, tiết tấu nhanh',
+      'nhạc nền điện ảnh nhẹ nhàng, có chiều sâu, lôi cuốn',
+      'nhạc chuông marimba vui tươi, hồn nhiên, trong trẻo',
+    ],
+  },
+];
+
+const normalizeSearchText = (value: string): string =>
+  value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .trim();
+
 export default function App() {
   const [text, setText] = useState('');
   const [language, setLanguage] = useState('vi');
@@ -326,6 +438,206 @@ export default function App() {
   const [serverUrlInput, setServerUrlInput] = useState(() => getApiBaseUrl());
   const [testingServerUrl, setTestingServerUrl] = useState(false);
   const [serverStatusMsg, setServerStatusMsg] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyItems, setHistoryItems] = useState<VoiceHistoryRecord[]>([]);
+  const [clonedVoices, setClonedVoices] = useState<ClonedVoiceProfile[]>(() => {
+    if (typeof window === 'undefined') return [];
+    try {
+      const raw = window.localStorage.getItem('giongnoiviet_cloned_voices_v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as ClonedVoiceProfile[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('giongnoiviet_cloned_voices_v1', JSON.stringify(clonedVoices));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [clonedVoices]);
+
+  useEffect(() => {
+    let cancelled = false;
+    listHistoryRecordings()
+      .then((items) => {
+        if (!cancelled) {
+          setHistoryItems(items);
+        }
+      })
+      .catch(console.error);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const [autoEmotion, setAutoEmotion] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('giongnoiviet_auto_emotion_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [autoDialogue, setAutoDialogue] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('giongnoiviet_auto_dialogue_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('giongnoiviet_auto_emotion_v1', String(autoEmotion));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [autoEmotion]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('giongnoiviet_auto_dialogue_v1', String(autoDialogue));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [autoDialogue]);
+
+  const [bgmEnabled, setBgmEnabled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('giongnoiviet_bgm_enabled_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [bgmDescription, setBgmDescription] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      return window.localStorage.getItem('giongnoiviet_bgm_desc_v1') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [bgmVolume, setBgmVolume] = useState<number>(() => {
+    if (typeof window === 'undefined') return 15;
+    try {
+      const saved = window.localStorage.getItem('giongnoiviet_bgm_volume_v1');
+      if (saved === null) return 15;
+      const parsed = Number.parseInt(saved, 10);
+      return Number.isFinite(parsed) ? Math.max(0, Math.min(100, parsed)) : 15;
+    } catch {
+      return 15;
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('giongnoiviet_bgm_enabled_v1', String(bgmEnabled));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [bgmEnabled]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('giongnoiviet_bgm_desc_v1', bgmDescription);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [bgmDescription]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('giongnoiviet_bgm_volume_v1', String(bgmVolume));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [bgmVolume]);
+
+  const [bgmDropdownOpen, setBgmDropdownOpen] = useState(false);
+  const [bgmFilterActive, setBgmFilterActive] = useState(false);
+  const bgmComboboxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!bgmEnabled) {
+      setBgmDropdownOpen(false);
+    }
+  }, [bgmEnabled]);
+
+  useEffect(() => {
+    if (!bgmDropdownOpen) return;
+
+    const handlePointerDownOutside = (event: PointerEvent) => {
+      if (bgmComboboxRef.current && !bgmComboboxRef.current.contains(event.target as Node)) {
+        setBgmDropdownOpen(false);
+      }
+    };
+
+    const handleFocusInOutside = (event: FocusEvent) => {
+      if (bgmComboboxRef.current && !bgmComboboxRef.current.contains(event.target as Node)) {
+        setBgmDropdownOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setBgmDropdownOpen(false);
+      }
+    };
+
+    document.addEventListener('pointerdown', handlePointerDownOutside);
+    document.addEventListener('focusin', handleFocusInOutside);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDownOutside);
+      document.removeEventListener('focusin', handleFocusInOutside);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [bgmDropdownOpen]);
+
+  const filteredBgmGroups = useMemo(() => {
+    const query = normalizeSearchText(bgmDescription);
+    if (!bgmFilterActive || !query) {
+      return BGM_SUGGESTION_GROUPS;
+    }
+    return BGM_SUGGESTION_GROUPS.map((group) => {
+      const groupMatched = normalizeSearchText(group.category).includes(query);
+      const matchedItems = groupMatched
+        ? group.items
+        : group.items.filter((item) => normalizeSearchText(item).includes(query));
+      return {
+        category: group.category,
+        items: matchedItems,
+      };
+    }).filter((group) => group.items.length > 0);
+  }, [bgmDescription, bgmFilterActive]);
+
+  const handleSelectScenario = useCallback((scenario: ScenarioPreset) => {
+    const { autoEmotion: nextEmotion, autoDialogue: nextDialogue } = getScenarioPresetModes(scenario);
+    setText(scenario.text);
+    setAutoEmotion(nextEmotion);
+    setAutoDialogue(nextDialogue);
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem('giongnoiviet_auto_emotion_v1', String(nextEmotion));
+        window.localStorage.setItem('giongnoiviet_auto_dialogue_v1', String(nextDialogue));
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+  }, []);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioBlobRef = useRef<Blob | null>(null);
@@ -457,17 +769,33 @@ export default function App() {
     [currentVoices, voiceFilter]
   );
 
-  const selectedVoice = useMemo(
-    () =>
+  const selectedClonedVoice = useMemo(
+    () => clonedVoices.find((v) => v.id === voiceId) || null,
+    [clonedVoices, voiceId]
+  );
+
+  const selectedVoice = useMemo(() => {
+    if (selectedClonedVoice) {
+      return {
+        id: selectedClonedVoice.id,
+        apiId: selectedClonedVoice.apiId,
+        name: selectedClonedVoice.name,
+        description: `Bản sao giọng nói của bạn · ${selectedClonedVoice.summaryVi}`,
+        type: 'special' as const,
+        pitchAdjust: selectedClonedVoice.pitchOffset,
+      };
+    }
+    return (
       filteredVoices.find((v) => v.id === voiceId) ||
       currentVoices.find((v) => v.id === voiceId) ||
       filteredVoices[0] ||
-      currentVoices[0],
-    [voiceId, filteredVoices, currentVoices]
-  );
+      currentVoices[0]
+    );
+  }, [selectedClonedVoice, voiceId, filteredVoices, currentVoices]);
 
   const handleFilterChange = (nextFilter: VoiceFilter) => {
     setVoiceFilter(nextFilter);
+    if (selectedClonedVoice && nextFilter === 'all') return;
     const nextList =
       nextFilter === 'all'
         ? currentVoices
@@ -476,6 +804,54 @@ export default function App() {
       setVoiceId(nextList[0].id);
     }
   };
+
+  const handleSaveClonedVoice = useCallback(
+    (newVoice: ClonedVoiceProfile, sampleTranscript?: string) => {
+      setClonedVoices((prev) => [newVoice, ...prev]);
+      setVoiceFilter('all');
+      setVoiceId(newVoice.id);
+      setText((prev) => (prev.trim() ? prev : sampleTranscript || prev));
+    },
+    []
+  );
+
+  const handleSelectClonedVoice = useCallback((voice: ClonedVoiceProfile) => {
+    setVoiceFilter('all');
+    setVoiceId(voice.id);
+  }, []);
+
+  const handleDeleteClonedVoice = useCallback(
+    (id: string) => {
+      setClonedVoices((prev) => prev.filter((v) => v.id !== id));
+      if (voiceId === id) {
+        setVoiceId(currentVoices[0]?.id || 'vi-f1');
+      }
+    },
+    [voiceId, currentVoices]
+  );
+
+  const handleReuseHistoryText = useCallback((savedText: string) => {
+    setText(savedText);
+    setError(null);
+  }, []);
+
+  const handleDeleteHistoryItem = useCallback(async (id: string) => {
+    try {
+      const updated = await deleteHistoryRecording(id);
+      setHistoryItems(updated);
+    } catch (err) {
+      console.error(err);
+    }
+  }, []);
+
+  const handleClearAllHistory = useCallback(async () => {
+    try {
+      await clearHistoryRecordings();
+      setHistoryItems([]);
+    } catch (err) {
+      console.error(err);
+    }
+  }, []);
 
   const handleSynthesize = useCallback(async () => {
     if (!text.trim()) {
@@ -492,7 +868,10 @@ export default function App() {
       let finalPitch = pitch;
       let finalSpeed = speed;
 
-      if (selectedVoice.type === 'child') {
+      if (selectedClonedVoice) {
+        finalPitch = selectedClonedVoice.pitchOffset + pitch;
+        finalSpeed = speed * selectedClonedVoice.speakingRate;
+      } else if (selectedVoice.type === 'child') {
         finalPitch = (selectedVoice.pitchAdjust || 8) + pitch * 0.5;
         finalSpeed = speed * 1.08;
       }
@@ -503,11 +882,55 @@ export default function App() {
         speed: isSSML ? 1.0 : finalSpeed,
         pitch: isSSML ? 0 : finalPitch,
         isSSML,
+        customStyle: selectedClonedVoice?.stylePrompt,
+        useVoiceDesign: Boolean(selectedClonedVoice),
+        voiceName: selectedVoice.name,
+        voiceDescription: selectedVoice.description,
+        voiceType: selectedVoice.type,
+        voiceRegion: selectedClonedVoice?.region,
+        language,
+        autoEmotion,
+        autoDialogue,
+        rawSpeed: speed,
+        rawPitch: pitch,
+        availableVoices: autoDialogue ? currentVoices : undefined,
       });
-      const wavBlob = createWavBlob(base64Audio);
+      let wavBlob = createWavBlob(base64Audio);
+      if (bgmEnabled) {
+        wavBlob = await mixSpeechWithBackgroundMusic(wavBlob, {
+          description: bgmDescription,
+          speechText: text,
+          volumePercent: bgmVolume,
+        });
+      }
+
       audioBlobRef.current = wavBlob;
       const url = URL.createObjectURL(wavBlob);
       setAudioUrl(url);
+
+      const baseModeLabel = autoDialogue
+        ? 'Đối thoại Nam - Nữ'
+        : autoEmotion
+          ? 'Cảm xúc sâu'
+          : 'Nhanh';
+      const modeLabel = bgmEnabled ? `${baseModeLabel} + Nhạc nền` : baseModeLabel;
+
+      wavBlob
+        .arrayBuffer()
+        .then((audioBuffer) =>
+          saveHistoryRecording({
+            text,
+            voiceName: selectedVoice.name,
+            modeLabel,
+            language,
+            audioBuffer,
+            mimeType: 'audio/wav',
+          })
+        )
+        .then((updated) => {
+          setHistoryItems(updated);
+        })
+        .catch(console.error);
 
       setTimeout(() => {
         audioRef.current?.play().catch(console.error);
@@ -519,7 +942,21 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [text, selectedVoice, speed, pitch, isSSML]);
+  }, [
+    text,
+    selectedVoice,
+    selectedClonedVoice,
+    speed,
+    pitch,
+    isSSML,
+    language,
+    autoEmotion,
+    autoDialogue,
+    currentVoices,
+    bgmEnabled,
+    bgmDescription,
+    bgmVolume,
+  ]);
 
   const handleDownload = useCallback(async () => {
     if (!audioUrl) return;
@@ -686,6 +1123,10 @@ export default function App() {
     const ctx = liveOutputCtxRef.current;
     if (!ctx) return;
 
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+
     const float32 = decodePcm24kToFloat32(base64Pcm);
     if (float32.length === 0) return;
 
@@ -736,6 +1177,15 @@ export default function App() {
     setLiveStatus('connecting');
 
     try {
+      // Create & resume AudioContexts synchronously during user click gesture
+      // so mobile browsers (iOS Safari / Android Chrome) allow audio output.
+      const inputCtx = createAudioContext(16000);
+      const outputCtx = createAudioContext(24000);
+      liveInputCtxRef.current = inputCtx;
+      liveOutputCtxRef.current = outputCtx;
+      void inputCtx.resume().catch(() => {});
+      void outputCtx.resume().catch(() => {});
+
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -745,12 +1195,8 @@ export default function App() {
       });
       liveStreamRef.current = stream;
 
-      const inputCtx = createAudioContext(16000);
-      const outputCtx = createAudioContext(24000);
       await inputCtx.resume();
       await outputCtx.resume();
-      liveInputCtxRef.current = inputCtx;
-      liveOutputCtxRef.current = outputCtx;
 
       const ws = new WebSocket(getLiveWebSocketUrl(selectedVoice.apiId || 'Zephyr'));
       liveWsRef.current = ws;
@@ -928,36 +1374,78 @@ export default function App() {
       </div>
 
       <div className="relative z-10 mx-auto max-w-7xl px-4 pt-[max(2rem,env(safe-area-inset-top))] pb-[max(2rem,env(safe-area-inset-bottom))] sm:px-6 lg:px-8 space-y-6">
-        {/* Liquid Glass Header Shell */}
-        <header className="relative overflow-hidden rounded-[32px] border border-t-white/45 border-l-white/25 border-r-white/15 border-b-white/10 bg-gradient-to-br from-white/[0.14] via-white/[0.06] to-white/[0.02] backdrop-blur-3xl backdrop-saturate-150 px-6 py-7 sm:px-10 shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.42),0_28px_70px_-15px_rgba(0,0,0,0.6)] text-center space-y-3">
+        {/* Compact Liquid Glass Header with Enlarged Icon & 3-Line Menu */}
+        <header className="relative overflow-hidden rounded-[28px] border border-t-white/45 border-l-white/25 border-r-white/15 border-b-white/10 bg-gradient-to-br from-white/[0.14] via-white/[0.06] to-white/[0.02] backdrop-blur-3xl backdrop-saturate-150 px-3.5 py-3 sm:px-6 sm:py-4 shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.42),0_20px_50px_-15px_rgba(0,0,0,0.6)] flex items-center justify-between gap-2.5 sm:gap-4">
           <span
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-12 top-0 h-px bg-gradient-to-r from-transparent via-white/75 to-transparent"
+            className="pointer-events-none absolute inset-x-10 top-0 h-px bg-gradient-to-r from-transparent via-white/75 to-transparent"
           />
-          <div className="flex justify-center">
-            <div className="rounded-[22px] border border-t-white/50 border-white/20 bg-white/10 p-1.5 shadow-[0_14px_34px_rgba(14,165,233,0.35)]">
+          <div className="flex items-center gap-2.5 sm:gap-5 min-w-0">
+            <div className="rounded-[20px] sm:rounded-[24px] border border-t-white/55 border-white/25 bg-white/10 p-1 sm:p-1.5 shadow-[0_14px_34px_rgba(14,165,233,0.42)] shrink-0">
               <img
                 src="./app-icon.png"
                 alt="Biểu tượng ứng dụng GIỌNG NÓI VIỆT"
-                className="h-16 w-16 sm:h-20 sm:w-20 rounded-[16px] object-cover"
+                className="h-14 w-14 sm:h-24 sm:w-24 rounded-[16px] sm:rounded-[18px] object-cover"
               />
             </div>
+            <h1 className="text-[17px] sm:text-4xl font-extrabold tracking-tight text-white drop-shadow-[0_2px_14px_rgba(0,0,0,0.35)] leading-tight truncate">
+              GIỌNG NÓI VIỆT
+            </h1>
           </div>
-          <div className="flex flex-wrap items-center justify-center gap-2 text-xs font-medium text-sky-100/85">
-            <span>Ứng dụng tạo giọng nói cho người Việt</span>
-            <span aria-hidden="true" className="text-white/35">·</span>
-            <span className="tabular-nums">40 Giọng Việt</span>
-            <span aria-hidden="true" className="text-white/35">·</span>
-            <span className="tabular-nums">30 Ngôn Ngữ</span>
-            <span aria-hidden="true" className="text-white/35">·</span>
-            <span className="font-mono tabular-nums">24 kHz WAV</span>
+
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(true)}
+              aria-label={`Mở lịch sử bản thu (${historyItems.length} bản thu)`}
+              aria-expanded={historyOpen}
+              className="relative inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-[18px] border border-t-white/45 border-white/20 bg-gradient-to-b from-white/[0.16] to-white/[0.06] hover:from-white/[0.25] hover:to-white/[0.12] px-2.5 py-2 sm:px-3.5 sm:py-2.5 text-xs sm:text-sm font-semibold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_10px_24px_rgba(0,0,0,0.35)] transition-all active:scale-95 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+            >
+              <svg
+                className="h-4 w-4 sm:h-[18px] sm:w-[18px] text-sky-200 shrink-0"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2}
+                aria-hidden="true"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
+                />
+              </svg>
+              <span>Lịch sử</span>
+              <span className="font-mono tabular-nums text-sky-200/95">
+                ({historyItems.length})
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMenuOpen(true)}
+              aria-label="Mở menu chức năng"
+              aria-expanded={menuOpen}
+              className="relative inline-flex min-h-[44px] items-center justify-center rounded-[18px] border border-t-white/45 border-white/20 bg-gradient-to-b from-white/[0.16] to-white/[0.06] hover:from-white/[0.25] hover:to-white/[0.12] p-2.5 sm:p-3 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_10px_24px_rgba(0,0,0,0.35)] transition-all active:scale-95 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70"
+            >
+              <svg
+                className="h-6 w-6"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2.2}
+                aria-hidden="true"
+              >
+                <path strokeLinecap="round" strokeLinejoin="round" d="M4 6h16M4 12h16M4 18h16" />
+              </svg>
+              {clonedVoices.length > 0 && (
+                <span
+                  aria-hidden="true"
+                  className="absolute -top-1 -right-1 h-3 w-3 rounded-full bg-emerald-400 ring-2 ring-[#091229]"
+                />
+              )}
+            </button>
           </div>
-          <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-white [text-wrap:balance] drop-shadow-[0_2px_14px_rgba(0,0,0,0.35)]">
-            GIỌNG NÓI VIỆT
-          </h1>
-          <p className="text-sm sm:text-base text-slate-200/85 max-w-2xl mx-auto leading-relaxed">
-            Ứng dụng tạo giọng nói cho người Việt — tổng hợp giọng nói tự nhiên đa sắc thái cho review phim, kể chuyện, bản tin và hội thoại.
-          </p>
         </header>
 
         {/* Main 2-Column Liquid Glass Workspace */}
@@ -1008,15 +1496,33 @@ export default function App() {
               </Field>
 
               <Field>
-                <Label htmlFor="voice-select">
-                  Giọng đọc chuyên nghiệp ({filteredVoices.length})
-                </Label>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <label htmlFor="voice-select" className="text-xs font-semibold tracking-wide text-slate-200/90">
+                    Giọng đọc ({filteredVoices.length + clonedVoices.length})
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setMenuOpen(true)}
+                    className="text-xs font-semibold text-sky-300 hover:text-sky-200 transition-colors"
+                  >
+                    + Thu giọng của tôi
+                  </button>
+                </div>
                 <Select
                   id="voice-select"
                   value={selectedVoice.id}
                   onChange={(e) => setVoiceId(e.target.value)}
                   className="font-medium"
                 >
+                  {clonedVoices.length > 0 && (
+                    <optgroup label="Giọng của tôi (Đã sao chép)">
+                      {clonedVoices.map((cv) => (
+                        <option key={cv.id} value={cv.id}>
+                          ★ {cv.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                   {voiceFilter === 'all' ? (
                     <>
                       <optgroup label="Giọng Trẻ Em (Chuẩn AI Pitch)">
@@ -1114,7 +1620,7 @@ export default function App() {
                   <button
                     key={p.name}
                     type="button"
-                    onClick={() => setText(p.text)}
+                    onClick={() => handleSelectScenario(p)}
                     className="w-full text-left p-3.5 rounded-[18px] border border-t-white/25 border-white/12 bg-gradient-to-br from-white/[0.09] to-white/[0.03] hover:from-white/[0.16] hover:to-white/[0.06] hover:border-t-white/45 transition-all duration-150 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60"
                   >
                     <div className="font-semibold text-xs text-sky-300 mb-1">
@@ -1365,7 +1871,179 @@ export default function App() {
                 </div>
               )}
 
-              <div className="mt-4 pt-5 border-t border-white/12 flex flex-wrap gap-3 items-center justify-between">
+              {/* Compact Background Music Mixer Row */}
+              <div className="mt-4 pt-4 border-t border-white/12">
+                <div className="rounded-[18px] border border-t-white/25 border-white/12 bg-slate-950/35 backdrop-blur-xl px-4 py-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <svg
+                        className={
+                          'h-4 w-4 shrink-0 transition-colors ' +
+                          (bgmEnabled ? 'text-sky-300' : 'text-slate-300/75')
+                        }
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        strokeWidth={2}
+                        aria-hidden="true"
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          d="M9 19V6l12-2v13M9 19a2 2 0 11-4 0 2 2 0 014 0zm12-2a2 2 0 11-4 0 2 2 0 014 0z"
+                        />
+                      </svg>
+                      <span className="text-xs sm:text-sm font-semibold text-white">
+                        Nhạc nền
+                      </span>
+                      <span className="hidden sm:inline text-xs text-slate-300/70 truncate">
+                        {bgmEnabled
+                          ? 'Tự trộn ngay trên trình duyệt (0 API)'
+                          : 'Chèn nhạc nền tự động theo ngữ cảnh'}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={bgmEnabled}
+                      aria-label="Bật hoặc tắt nhạc nền tự động"
+                      onClick={() => setBgmEnabled((prev) => !prev)}
+                      className={
+                        'relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/70 ' +
+                        (bgmEnabled
+                          ? 'bg-sky-500 border-sky-300/60'
+                          : 'bg-slate-700/80 border-white/20')
+                      }
+                    >
+                      <span
+                        className={
+                          'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-200 ' +
+                          (bgmEnabled ? 'translate-x-5' : 'translate-x-0.5')
+                        }
+                      />
+                    </button>
+                  </div>
+
+                  <div
+                    className={
+                      'grid transition-all duration-200 ease-out ' +
+                      (bgmEnabled
+                        ? 'grid-rows-[1fr] opacity-100 mt-3 pt-3 border-t border-white/10'
+                        : 'grid-rows-[0fr] opacity-0 pointer-events-none')
+                    }
+                    aria-hidden={!bgmEnabled}
+                  >
+                    <div className={bgmDropdownOpen ? 'overflow-visible' : 'overflow-hidden'}>
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                        <div ref={bgmComboboxRef} className="relative flex-1 min-w-0">
+                          <input
+                            type="text"
+                            role="combobox"
+                            aria-expanded={bgmDropdownOpen}
+                            aria-autocomplete="list"
+                            aria-controls="bgm-suggestions-listbox"
+                            value={bgmDescription}
+                            onFocus={() => {
+                              setBgmFilterActive(false);
+                              setBgmDropdownOpen(true);
+                            }}
+                            onClick={() => {
+                              if (!bgmDropdownOpen) {
+                                setBgmFilterActive(false);
+                                setBgmDropdownOpen(true);
+                              }
+                            }}
+                            onChange={(e) => {
+                              setBgmDescription(e.target.value);
+                              setBgmFilterActive(true);
+                              setBgmDropdownOpen(true);
+                            }}
+                            tabIndex={bgmEnabled ? 0 : -1}
+                            placeholder="Mô tả nhạc nền: vd piano buồn, guitar vui tươi, tin tức..."
+                            aria-label="Mô tả thể loại nhạc nền"
+                            className="w-full rounded-[14px] border border-t-white/25 border-white/15 bg-white/[0.06] px-3.5 py-2 text-xs sm:text-sm text-white placeholder:text-slate-300/55 focus:outline-none focus:ring-2 focus:ring-sky-300/60 focus:border-sky-200/50"
+                          />
+
+                          {bgmEnabled && bgmDropdownOpen && (
+                            <div
+                              id="bgm-suggestions-listbox"
+                              role="listbox"
+                              aria-label="Gợi ý nhạc nền"
+                              className="absolute left-0 right-0 bottom-full mb-2 z-40 max-h-64 sm:max-h-72 overflow-y-auto rounded-[18px] border border-t-white/35 border-l-white/20 border-r-white/15 border-b-white/10 bg-[#091229]/95 backdrop-blur-3xl backdrop-saturate-150 p-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_20px_50px_-10px_rgba(0,0,0,0.85)] space-y-2"
+                            >
+                              {filteredBgmGroups.length === 0 ? (
+                                <div className="px-3 py-2.5 text-xs text-slate-300/80 leading-relaxed">
+                                  Không có gợi ý trùng khớp — ứng dụng sẽ tự phối nhạc theo mô tả bạn vừa nhập.
+                                </div>
+                              ) : (
+                                filteredBgmGroups.map((group) => (
+                                  <div key={group.category} className="space-y-1">
+                                    <div className="px-2.5 pt-1 text-[11px] font-bold uppercase tracking-wider text-sky-300/90">
+                                      {group.category}
+                                    </div>
+                                    <div className="space-y-0.5">
+                                      {group.items.map((item) => {
+                                        const isSelected = bgmDescription.trim() === item;
+                                        return (
+                                          <button
+                                            key={item}
+                                            type="button"
+                                            role="option"
+                                            aria-selected={isSelected}
+                                            onClick={() => {
+                                              setBgmDescription(item);
+                                              setBgmFilterActive(false);
+                                              setBgmDropdownOpen(false);
+                                            }}
+                                            className={
+                                              'w-full text-left rounded-[12px] px-3 py-2 text-xs sm:text-[13px] leading-snug transition-colors ' +
+                                              (isSelected
+                                                ? 'bg-sky-500/25 text-white font-medium border border-sky-300/35'
+                                                : 'text-slate-200/90 hover:bg-white/[0.1] hover:text-white border border-transparent')
+                                            }
+                                          >
+                                            {item}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2.5 sm:w-52 shrink-0">
+                          <label
+                            htmlFor="bgm-volume-range"
+                            className="text-xs font-medium text-slate-200/90 whitespace-nowrap"
+                          >
+                            Âm lượng
+                          </label>
+                          <input
+                            id="bgm-volume-range"
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={1}
+                            tabIndex={bgmEnabled ? 0 : -1}
+                            value={bgmVolume}
+                            onChange={(e) => setBgmVolume(parseInt(e.target.value, 10))}
+                            className="w-full h-1.5 rounded-full bg-white/15 accent-sky-400 cursor-pointer"
+                          />
+                          <span className="font-mono tabular-nums text-xs font-semibold text-sky-300 w-9 text-right shrink-0">
+                            {bgmVolume}%
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-4 flex flex-wrap gap-3 items-center justify-between">
                 <div className="flex flex-wrap gap-3">
                   <Button
                     type="button"
@@ -1507,50 +2185,89 @@ export default function App() {
           </div>
         </div>
 
-        {/* Full-Width Liquid Glass Capability Strip */}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-          <div className="relative overflow-hidden rounded-[24px] border border-t-white/35 border-white/15 bg-gradient-to-br from-white/[0.11] to-white/[0.03] backdrop-blur-2xl backdrop-saturate-150 p-5 text-center shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.32),0_18px_40px_rgba(0,0,0,0.4)]">
-            <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-cyan-200">
-              40
-            </div>
-            <div className="text-xs font-medium text-slate-200/80 mt-1">
-              Giọng Việt
-            </div>
-          </div>
-          <div className="relative overflow-hidden rounded-[24px] border border-t-white/35 border-white/15 bg-gradient-to-br from-white/[0.11] to-white/[0.03] backdrop-blur-2xl backdrop-saturate-150 p-5 text-center shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.32),0_18px_40px_rgba(0,0,0,0.4)]">
-            <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-sky-200">
-              30
-            </div>
-            <div className="text-xs font-medium text-slate-200/80 mt-1">
-              Ngôn ngữ
-            </div>
-          </div>
-          <div className="relative overflow-hidden rounded-[24px] border border-t-white/35 border-white/15 bg-gradient-to-br from-white/[0.11] to-white/[0.03] backdrop-blur-2xl backdrop-saturate-150 p-5 text-center shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.32),0_18px_40px_rgba(0,0,0,0.4)]">
-            <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-emerald-200">
-              24k
-            </div>
-            <div className="text-xs font-medium text-slate-200/80 mt-1">
-              Sampling Rate
+        {/* Introductory Info & Capabilities Section Moved Below */}
+        <section className="relative overflow-hidden rounded-[28px] border border-t-white/35 border-white/15 bg-gradient-to-br from-white/[0.1] via-white/[0.05] to-white/[0.02] backdrop-blur-2xl backdrop-saturate-150 p-6 text-center space-y-5 shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.3),0_20px_50px_rgba(0,0,0,0.45)]">
+          <div className="space-y-2">
+            <h2 className="text-lg sm:text-xl font-bold text-white">
+              GIỌNG NÓI VIỆT — Ứng dụng tạo giọng nói cho người Việt
+            </h2>
+            <p className="text-sm text-slate-200/85 max-w-2xl mx-auto leading-relaxed">
+              Tổng hợp giọng nói tự nhiên đa sắc thái cho review phim, kể chuyện, bản tin và hội thoại. Hỗ trợ thu mẫu để sao chép giọng nói cá nhân và trò chuyện rảnh tay cùng AI Live.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1 text-xs font-medium text-sky-100/80">
+              <span className="tabular-nums">40 Giọng Việt</span>
+              <span aria-hidden="true" className="text-white/35">·</span>
+              <span className="tabular-nums">30 Ngôn Ngữ</span>
+              <span aria-hidden="true" className="text-white/35">·</span>
+              <span className="font-mono tabular-nums">24 kHz WAV</span>
+              <span aria-hidden="true" className="text-white/35">·</span>
+              <span>Sao chép giọng cá nhân</span>
             </div>
           </div>
-          <div className="relative overflow-hidden rounded-[24px] border border-t-white/35 border-white/15 bg-gradient-to-br from-white/[0.11] to-white/[0.03] backdrop-blur-2xl backdrop-saturate-150 p-5 text-center shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.32),0_18px_40px_rgba(0,0,0,0.4)]">
-            <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-indigo-200">
-              AI
-            </div>
-            <div className="text-xs font-medium text-slate-200/80 mt-1">
-              Pitch Shift
-            </div>
-          </div>
-        </div>
 
-        {/* Developer Footer */}
-        <footer className="rounded-[22px] border border-t-white/25 border-white/10 bg-gradient-to-r from-white/[0.08] via-white/[0.04] to-white/[0.08] backdrop-blur-2xl px-6 py-4 text-center shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]">
-          <p className="text-xs sm:text-sm text-slate-200/85 font-medium">
-            GIỌNG NÓI VIỆT · Ứng dụng tạo giọng nói cho người Việt · Nhà phát triển:{' '}
-            <span className="font-semibold text-sky-200">Tân Nguyễn</span>
-          </p>
-        </footer>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
+            <div className="relative overflow-hidden rounded-[20px] border border-t-white/30 border-white/12 bg-white/[0.05] p-4 text-center shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]">
+              <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-cyan-200">
+                40
+              </div>
+              <div className="text-xs font-medium text-slate-200/80 mt-1">
+                Giọng Việt
+              </div>
+            </div>
+            <div className="relative overflow-hidden rounded-[20px] border border-t-white/30 border-white/12 bg-white/[0.05] p-4 text-center shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]">
+              <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-sky-200">
+                30
+              </div>
+              <div className="text-xs font-medium text-slate-200/80 mt-1">
+                Ngôn ngữ
+              </div>
+            </div>
+            <div className="relative overflow-hidden rounded-[20px] border border-t-white/30 border-white/12 bg-white/[0.05] p-4 text-center shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]">
+              <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-emerald-200">
+                24k
+              </div>
+              <div className="text-xs font-medium text-slate-200/80 mt-1">
+                Sampling Rate
+              </div>
+            </div>
+            <div className="relative overflow-hidden rounded-[20px] border border-t-white/30 border-white/12 bg-white/[0.05] p-4 text-center shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]">
+              <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-indigo-200">
+                AI
+              </div>
+              <div className="text-xs font-medium text-slate-200/80 mt-1">
+                Sao chép & Pitch
+              </div>
+            </div>
+          </div>
+
+          <footer className="pt-3 border-t border-white/12 text-xs sm:text-sm text-slate-200/85 font-medium">
+            Nhà phát triển: <span className="font-semibold text-sky-200">Tân Nguyễn</span>
+          </footer>
+        </section>
       </div>
+
+      <MenuDrawer
+        open={menuOpen}
+        onClose={() => setMenuOpen(false)}
+        clonedVoices={clonedVoices}
+        activeVoiceId={selectedVoice?.id || voiceId}
+        onSaveClonedVoice={handleSaveClonedVoice}
+        onSelectClonedVoice={handleSelectClonedVoice}
+        onDeleteClonedVoice={handleDeleteClonedVoice}
+        autoEmotion={autoEmotion}
+        onToggleAutoEmotion={setAutoEmotion}
+        autoDialogue={autoDialogue}
+        onToggleAutoDialogue={setAutoDialogue}
+      />
+
+      <HistoryModal
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        items={historyItems}
+        onReuseText={handleReuseHistoryText}
+        onDeleteItem={handleDeleteHistoryItem}
+        onClearAll={handleClearAllHistory}
+      />
     </div>
   );
 }

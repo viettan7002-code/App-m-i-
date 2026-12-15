@@ -22,12 +22,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 24
+      - name: Set up Node.js 20
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '20'
 
-      - name: Set up Java 21
+      - name: Set up Java JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
@@ -44,7 +44,7 @@ jobs:
             echo "$ANDROID_SDK/platform-tools" >> "$GITHUB_PATH"
             set +o pipefail
             yes | "$SDKMANAGER" --sdk_root="$ANDROID_SDK" --licenses >/dev/null 2>&1 || true
-            "$SDKMANAGER" --sdk_root="$ANDROID_SDK" "platform-tools" "platforms;android-37" >/dev/null 2>&1 || true
+            "$SDKMANAGER" --sdk_root="$ANDROID_SDK" "platform-tools" "platforms;android-35" "build-tools;35.0.0" >/dev/null 2>&1 || true
           fi
 
       - name: Cache Gradle dependencies
@@ -53,24 +53,19 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('package.json') }}
+          key: gradle-${{ runner.os }}-${{ hashFiles('package.json', 'android/build.gradle', 'android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-${{ runner.os }}-
 
       - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install --no-audit --no-fund
-          fi
+        run: npm install --no-audit --no-fund
 
       - name: Build web bundle
         env:
           VITE_API_BASE_URL: ${{ inputs.api_base_url || vars.VITE_API_BASE_URL || secrets.VITE_API_BASE_URL || 'https://ais-pre-mud4inme74a5nw6haea7p7-539491880276.asia-southeast1.run.app' }}
         run: npm run build
 
-      - name: Prepare Capacitor Android project
+      - name: Sync Capacitor Android
         env:
           CI: 'true'
           CAPACITOR_TELEMETRY: 'false'
@@ -80,13 +75,7 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Apply custom app icon assets
-        run: |
-          if [ -d "resources/android/res" ]; then
-            cp -rf resources/android/res/* android/app/src/main/res/
-          fi
-
-      - name: Configure Android microphone & audio permissions
+      - name: Ensure AndroidManifest permissions
         run: |
           node -e '
           const fs = require("fs");
@@ -94,8 +83,12 @@ jobs:
           let xml = fs.readFileSync(manifestPath, "utf8");
           const entries = [
             "<uses-permission android:name=\"android.permission.INTERNET\" />",
+            "<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />",
             "<uses-permission android:name=\"android.permission.RECORD_AUDIO\" />",
             "<uses-permission android:name=\"android.permission.MODIFY_AUDIO_SETTINGS\" />",
+            "<uses-permission android:name=\"android.permission.READ_MEDIA_AUDIO\" />",
+            "<uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />",
+            "<uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />",
             "<uses-feature android:name=\"android.hardware.microphone\" android:required=\"false\" />"
           ];
           const missing = entries.filter((entry) => {
@@ -108,6 +101,12 @@ jobs:
           }
           '
 
+      - name: Apply custom app icon assets (if present)
+        run: |
+          if [ -d "resources/android/res" ]; then
+            cp -rf resources/android/res/* android/app/src/main/res/
+          fi
+
       - name: Build Debug APK
         working-directory: android
         run: |
@@ -117,6 +116,6 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tts-studio-ai-debug-apk
+          name: giong-noi-viet-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

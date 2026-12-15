@@ -10,9 +10,9 @@
     "start": "node server.ts"
   },
   "dependencies": {
-    "@capacitor/android": "^9.1.0",
-    "@capacitor/cli": "^9.1.0",
-    "@capacitor/core": "^9.1.0",
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/cli": "^7.6.11",
+    "@capacitor/core": "^7.6.11",
     "@google/genai": "^3.7.0",
     "@tailwindcss/vite": "^4.3.5",
     "@types/express": "^5.0.6",
